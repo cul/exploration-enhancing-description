@@ -1,0 +1,97 @@
+# Exploration Project: "Enhancing Description"
+
+This is a project where we manage configurations and scripts related to our "Enhancing Description" exploration project.
+
+# Deploying with SAM
+
+This project uses the AWS Serverless Application Model (SAM) for deployment.
+
+`sam` is the command-line tool for the AWS Serverless Application Model (SAM), a free, open-source framework from AWS for building and deploying serverless applications like this one.
+
+The SAM configuration lives in our template.yaml file. SAM templates are an extension of AWS CloudFormation, AWS's infrastructure-as-code service. This template declares everything our pipeline needs (the S3 bucket, the Lambda function, its permissions, the S3 triggers, and the failure queue). A plain CloudFormation script that accomplishes the same thing would be more complicated.
+
+You can install SAM with Homebrew:
+
+`brew install aws-sam-cli`
+
+Once you have SAM installed, you can run the commands described below.
+
+## Build the project
+
+This requires you to have Docker installed locally.  Install Docker (if you don't have it already), start Docker, and then run the following command:
+
+`sam build --use-container`
+
+## After building, deploy the project
+
+The command below will run an interactive deployment process, prompting for the bucket name and other template.yaml parameters that you want to apply to your setup.
+
+`sam deploy --guided`
+
+NOTE: This is not the exact command that you will use!  More arguments are needed.  Read on!
+
+When you run this, you'll be prompted for some values.  Here are some example values that you could use (and any blank values use the default values shown in brackets):
+
+```
+Stack Name [sam-app]: example-stack-name
+AWS Region [us-east-1]:
+Parameter BucketName []: example-bucket-name
+Parameter GeneratorModelId []: global.anthropic.claude-sonnet-5-5
+Parameter AssessorModelId []: global.anthropic.claude-opus-5-5
+Parameter RubricPrefix [rubrics/]:
+#Shows you resources changes to be deployed and require a 'Y' to initiate deploy
+Confirm changes before deploy [y/N]:
+#SAM needs permission to be able to create roles to connect to the resources in your template
+Allow SAM CLI IAM role creation [Y/n]:
+#Preserves the state of previously provisioned resources when an operation fails
+Disable rollback [y/N]: N
+Save arguments to configuration file [Y/n]: Y
+SAM configuration file [samconfig.toml]:
+SAM configuration environment [default]:
+```
+
+In case above where you see something like "[y/N]", this means that options include "y" or "n".  Whichever letter is capitalized is the default value you would get if you don't enter a value.
+
+**Important:** Make sure your stack name (from the Stack Name interactive field) is not too long.  From testing, it seems like 26 characters is as high as we want to go.  Any longer and it will get truncated, and if you have a highly restrictive set of IAM permissions defined you'll run into issues where your truncated name doesn't match your IAM permission rules.  Imagine an IAM permission that grants this process access to operations on a stack called "the-greatest-stack-in-the-world".  If that name gets automatically truncated and your stack ends up being called "the-greatest-stack-in-the-", then the truncated stack name won't match your IAM rules and you'll get tons of permission denied errors.
+
+**Also important:** We are delegating permission assignment to an AWS role, so you'll need to run deployment using a profile that assumes the correct role.  So a real deployment operation command will look something like this:
+
+`sam deploy --profile enhancing-description-deployer-role --guided`
+
+This assumes that you have a local ~/.aws/config that contains entries like this:
+
+```
+# Your main profile, named "someuser".
+# Note: "someuser" is a placeholder for your actual main profile name.
+[profile someuser]
+region = us-east-1
+output = json
+
+# Your profile where you assume a role that's allowed to deploy the enhancing-description stack
+# Note: "000000000000" is a placeholder for your actual account ID.
+[profile enhancing-description-deployer-role]
+role_arn = arn:aws:iam::000000000000:role/enhancing-description-deployer-role
+role_session_name = cli-session
+source_profile = someuser
+region = us-east-1
+# Note: Value below is a placeholder. You can find your actual device name by running `aws iam list-mfa-devices --user-name someuser --profile someuser`
+mfa_serial = arn:aws:iam::000000000000:mfa/my-phone-where-i-set-up-2fa
+```
+
+## Deleting the deployed stack and its associated resources
+
+To delete the deployed stack, first make sure that the S3 bucket is EMPTY!  This stack will fail to delete if the bucket contains anything!
+
+Then run:
+
+`sam delete --profile enhancing-description-deployer-role`
+
+## You can tail the deployed stack logs to watch for progress or errors
+
+Assuming that your enhancing-description-deployer-role has been granted permission to view logs, you can run this command first to export your credentials to ENV variables:
+
+`eval "$(aws configure export-credentials --profile enhancing-description-deployer-role --format env)"`
+
+And then once those env variables are in place, you can run this right after to tail the logs of a specifically named stack:
+
+`sam logs --stack-name NAME-OF-YOUR-STACK --tail`

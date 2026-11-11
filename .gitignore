@@ -1,0 +1,35 @@
+# AWS SAM build artifacts
+.aws-sam/
+
+# samconfig.toml file contains developer-specific settings, so we'll ignore it
+samconfig.toml
+
+# Dependencies
+node_modules/
+
+# Environment / secrets
+.env
+.env.*
+env.json
+*.pem
+
+# Logs
+*.log
+npm-debug.log*
+
+# Build / packaging output
+dist/
+coverage/
+*.zip
+
+# OS files
+.DS_Store
+
+# Editors
+.vscode/
+.idea/
+*.swp
+
+# For now, ignore our working rubric docs
+src/rubrics/*
+!src/rubrics/.gitkeep

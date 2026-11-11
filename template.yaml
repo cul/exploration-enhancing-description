@@ -1,0 +1,76 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: Architectural drawing -> MARCXML record -> quality assessment, using Claude on Amazon Bedrock
+
+Parameters:
+  BucketName:
+    Type: String
+    Description: Globally unique name for the drawings bucket (created by this stack)
+  GeneratorModelId:
+    Type: String
+    Description: Bedrock inference profile ID for the cataloging step (e.g. a us. or global. Claude Sonnet/Opus profile)
+  AssessorModelId:
+    Type: String
+    Description: Bedrock inference profile ID for the assessment step (can be the same as GeneratorModelId)
+  RubricPrefix:
+    Type: String
+    Default: rubrics/
+
+Globals:
+  Function:
+    Runtime: nodejs22.x
+    Timeout: 600
+    MemorySize: 2048
+
+Resources:
+  DrawingsBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Ref BucketName
+
+  MarcPipelineFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/
+      Handler: index.handler
+      Environment:
+        Variables:
+          GENERATOR_MODEL_ID: !Ref GeneratorModelId
+          ASSESSOR_MODEL_ID: !Ref AssessorModelId
+          RUBRIC_BUCKET: !Ref BucketName
+          RUBRIC_PREFIX: !Ref RubricPrefix
+      Policies:
+        # Built from the parameter (not !Ref DrawingsBucket) to avoid a circular dependency.
+        - S3CrudPolicy:
+            BucketName: !Ref BucketName
+        - Statement:
+            - Effect: Allow
+              Action: bedrock:InvokeModel
+              Resource:
+                - !Sub arn:aws:bedrock:*:${AWS::AccountId}:inference-profile/*
+                - arn:aws:bedrock:*::foundation-model/anthropic.*
+      # One event per image suffix: only images trigger the function,
+      # so the .marcxml and -assessment.txt outputs never cause a loop.
+      Events:
+        Jpg:  {Type: S3, Properties: {Bucket: !Ref DrawingsBucket, Events: s3:ObjectCreated:*, Filter: {S3Key: {Rules: [{Name: suffix, Value: .jpg}]}}}}
+        Jpeg: {Type: S3, Properties: {Bucket: !Ref DrawingsBucket, Events: s3:ObjectCreated:*, Filter: {S3Key: {Rules: [{Name: suffix, Value: .jpeg}]}}}}
+        Png:  {Type: S3, Properties: {Bucket: !Ref DrawingsBucket, Events: s3:ObjectCreated:*, Filter: {S3Key: {Rules: [{Name: suffix, Value: .png}]}}}}
+        Tif:  {Type: S3, Properties: {Bucket: !Ref DrawingsBucket, Events: s3:ObjectCreated:*, Filter: {S3Key: {Rules: [{Name: suffix, Value: .tif}]}}}}
+        Tiff: {Type: S3, Properties: {Bucket: !Ref DrawingsBucket, Events: s3:ObjectCreated:*, Filter: {S3Key: {Rules: [{Name: suffix, Value: .tiff}]}}}}
+      EventInvokeConfig:
+        MaximumRetryAttempts: 1
+        DestinationConfig:
+          OnFailure:
+            Type: SQS
+            Destination: !GetAtt FailedDrawingsQueue.Arn
+
+  FailedDrawingsQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      MessageRetentionPeriod: 1209600
+
+Outputs:
+  Bucket:
+    Value: !Ref DrawingsBucket
+  FailedQueueUrl:
+    Value: !Ref FailedDrawingsQueue
