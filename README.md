@@ -18,7 +18,7 @@ Once you have SAM installed, you can run the commands described below.
 
 ## Build the project
 
-This requires you to have Docker installed locally.  Install Docker (if you don't have it already), start Docker, and then run the following command:
+This requires you to have Docker installed locally. Install Docker (if you don't have it already), start Docker, and then run the following command:
 
 `sam build --use-container`
 
@@ -28,9 +28,9 @@ The command below will run an interactive deployment process, prompting for the 
 
 `sam deploy --guided`
 
-NOTE: This is not the exact command that you will use!  More arguments are needed.  Read on!
+NOTE: This is not the exact command that you will use! More arguments are needed. Read on!
 
-When you run this, you'll be prompted for some values.  Here are some example values that you could use (and any blank values use the default values shown in brackets):
+When you run this, you'll be prompted for some values. Here are some example values that you could use (and any blank values use the default values shown in brackets):
 
 ```
 Stack Name [sam-app]: example-stack-name
@@ -50,11 +50,11 @@ SAM configuration file [samconfig.toml]:
 SAM configuration environment [default]:
 ```
 
-In case above where you see something like "[y/N]", this means that options include "y" or "n".  Whichever letter is capitalized is the default value you would get if you don't enter a value.
+In case above where you see something like "[y/N]", this means that options include "y" or "n". Whichever letter is capitalized is the default value you would get if you don't enter a value.
 
-**Important:** Make sure your stack name (from the Stack Name interactive field) is not too long.  From testing, it seems like 26 characters is as high as we want to go.  Any longer and it will get truncated, and if you have a highly restrictive set of IAM permissions defined you'll run into issues where your truncated name doesn't match your IAM permission rules.  Imagine an IAM permission that grants this process access to operations on a stack called "the-greatest-stack-in-the-world".  If that name gets automatically truncated and your stack ends up being called "the-greatest-stack-in-the-", then the truncated stack name won't match your IAM rules and you'll get tons of permission denied errors.
+**Important:** Make sure your stack name (from the Stack Name interactive field) is not too long. From testing, it seems like 26 characters is as high as we want to go. Any longer and it will get truncated, and if you have a highly restrictive set of IAM permissions defined you'll run into issues where your truncated name doesn't match your IAM permission rules. Imagine an IAM permission that grants this process access to operations on a stack called "the-greatest-stack-in-the-world". If that name gets automatically truncated and your stack ends up being called "the-greatest-stack-in-the-", then the truncated stack name won't match your IAM rules and you'll get tons of permission denied errors.
 
-**Also important:** We are delegating permission assignment to an AWS role, so you'll need to run deployment using a profile that assumes the correct role.  So a real deployment operation command will look something like this:
+**Also important:** We are delegating permission assignment to an AWS role, so you'll need to run deployment using a profile that assumes the correct role. So a real deployment operation command will look something like this:
 
 `sam deploy --profile enhancing-description-deployer-role --guided`
 
@@ -80,7 +80,7 @@ mfa_serial = arn:aws:iam::000000000000:mfa/my-phone-where-i-set-up-2fa
 
 ## Deleting the deployed stack and its associated resources
 
-To delete the deployed stack, first make sure that the S3 bucket is EMPTY!  This stack will fail to delete if the bucket contains anything!
+To delete the deployed stack, first make sure that the S3 bucket is EMPTY! This stack will fail to delete if the bucket contains anything!
 
 Then run:
 
@@ -95,3 +95,16 @@ Assuming that your enhancing-description-deployer-role has been granted permissi
 And then once those env variables are in place, you can run this right after to tail the logs of a specifically named stack:
 
 `sam logs --stack-name NAME-OF-YOUR-STACK --tail`
+
+## Deploying Changes to an Existing Stack
+
+You can make changes to the script files without needing to teardown the entire stack, but it requires rebuilding locally and rerunning deployment.
+
+Steps:
+
+1. Make your change locally in the `src/` directory and save.
+2. Run the build command: `sam build --use-container`
+3. Run the deploy command: `sam deploy sam deploy --profile PROFILE_NAME --guided`
+4. Follow the prompts to complete deployment -- ideally using the same exact parameters that were supplied in early deployments to minimize changes to the stack. These should be provided in brackets if you saved the values in a `samconfig.toml` file.
+
+Sam, which uses cloud formation behind the scenes, will preserve unchanged resources and only modify those that need to be updated. In most cases for this project, the resources that will be modified are the: DrawingsBucket where users upload images and the lambda function that runs the javascript code.
