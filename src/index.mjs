@@ -1,6 +1,6 @@
 /**
  * S3-triggered pipeline (Node.js Lambda):
- *   1. New architectural-drawing image lands in S3.
+ *   1. New architectural-drawing image or PDF lands in S3.
  *   2. Claude (Bedrock) describes it as a MARC record -> saved as <name>.marcxml
  *   3. Claude (Bedrock) grades that MARCXML against rubric documents -> saved as <name>-assessment.txt
  */
@@ -25,6 +25,8 @@ const BUNDLED_RUBRIC_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)
 const INCLUDE_IMAGE_IN_ASSESSMENT = (process.env.INCLUDE_IMAGE_IN_ASSESSMENT || "true").toLowerCase() === "true";
 
 const IMAGE_SUFFIXES = [".jpg", ".jpeg", ".png", ".tif", ".tiff", ".webp", ".gif"];
+const PDF_SUFFIXES = [".pdf"];
+const SOURCE_SUFFIXES = [...IMAGE_SUFFIXES, ...PDF_SUFFIXES];
 const MAX_IMAGE_BYTES = 3_700_000; // stay under Bedrock's ~3.75 MB per-image limit
 const MARC_NS = "http://www.loc.gov/MARC21/slim";
 // Rubric files looked up under RUBRIC_PREFIX in S3, with fallback to the copies bundled in src/rubrics.
@@ -51,7 +53,7 @@ Content rules:
 - Use 300 for extent and physical description; 255 for scale if stated; 520 for a summary of what is depicted (plan, elevation, section, detail, etc.).
 - Use 100/110 and 700/710 for architects, firms, delineators, with relator terms ($e) where clear.
 - Use 650 and 655 (e.g. Art & Architecture Thesaurus terms with $2 aat) for subject and genre/form.
-- Never invent facts. If something is inferred rather than read from the image, bracket it and/or explain it in a 500 note. If text is illegible, say so in a note rather than guessing.`;
+- Never invent facts. If something is inferred rather than read from the drawing, bracket it and/or explain it in a 500 note. If text is illegible, say so in a note rather than guessing.`;
 
 const ASSESSOR_SYSTEM = `You are a senior cataloging quality reviewer. You will be given rubric documents that define four quality levels for MARC records: excellent, good, poor, and fail. Apply those rubrics faithfully and consistently; they take precedence over your own preferences.
 
@@ -79,10 +81,27 @@ async function prepareImage(raw) {
       .jpeg({ quality, mozjpeg: true })
       .toBuffer();
     if (data.length <= MAX_IMAGE_BYTES || quality <= 50) {
-      return { mediaType: "image/jpeg", b64: data.toString("base64") };
+      return { kind: "image", mediaType: "image/jpeg", b64: data.toString("base64") };
     }
     quality -= 8;
   }
+}
+
+/** PDFs are sent to Claude as-is, base64-encoded (assumes the PDF fits within the request limits). */
+function preparePdf(raw) {
+  // return { kind: "pdf", mediaType: "application/pdf", b64: raw.toString("base64") };
+  return { kind: "pdf", mediaType: "application/pdf", b64: raw };
+}
+
+/** Normalize an uploaded source file (image or PDF) into { kind, mediaType, b64 }. */
+async function prepareSource(raw, key) {
+  return PDF_SUFFIXES.some(s => key.toLowerCase().endsWith(s)) ? preparePdf(raw) : prepareImage(raw);
+}
+
+/** InvokeModel (Anthropic Messages format) content block for the source file. */
+function sourceContentBlock(source) {
+  const type = source.kind === "pdf" ? "document" : "image";
+  return { type, source: { type: "base64", media_type: source.mediaType, data: source.b64 } };
 }
 
 async function callClaude(modelId, system, messages, maxTokens = 8000) {
@@ -166,11 +185,11 @@ async function loadRubricBlocks() {
 // ---------------------------------------------------------------------------
 // Pipeline steps
 // ---------------------------------------------------------------------------
-async function generateMarcXml(image, filename) {
+async function generateMarcXml(source, filename) {
   const messages = [{
     role: "user",
     content: [
-      { type: "image", source: { type: "base64", media_type: image.mediaType, data: image.b64 } },
+      sourceContentBlock(source),
       { type: "text", text: `Catalog this architectural drawing (source file: ${filename}). Return MARCXML only.` },
     ],
   }];
@@ -187,12 +206,15 @@ async function generateMarcXml(image, filename) {
   }
 }
 
-async function assessMarcXml(marcXml, image) {
+async function assessMarcXml(marcXml, source) {
   // Uses the Converse API (rather than InvokeModel) because it accepts DOCX rubric documents natively.
   const content = await loadRubricBlocks();
   if (INCLUDE_IMAGE_IN_ASSESSMENT) {
     content.push({ text: "The original drawing the record describes:" });
-    content.push({ image: { format: "jpeg", source: { bytes: Buffer.from(image.b64, "base64") } } });
+    const bytes = Buffer.from(source.b64, "base64");
+    content.push(source.kind === "pdf"
+      ? { document: { format: "pdf", name: "original drawing", source: { bytes } } }
+      : { image: { format: "jpeg", source: { bytes } } });
   }
   content.push({ text: `Assess this MARC record (MARCXML) against the rubrics:\n\n${marcXml}` });
 
@@ -220,7 +242,7 @@ export const handler = async (event) => {
     const key = decodeURIComponent(rec.s3.object.key.replace(/\+/g, " "));
 
     // Defensive guard against re-triggering on our own outputs or on rubric files.
-    if (!IMAGE_SUFFIXES.some(s => key.toLowerCase().endsWith(s)) || key.startsWith(RUBRIC_PREFIX)) {
+    if (!SOURCE_SUFFIXES.some(s => key.toLowerCase().endsWith(s)) || key.startsWith(RUBRIC_PREFIX)) {
       console.log(`Skipping ${key}`);
       continue;
     }
@@ -231,17 +253,17 @@ export const handler = async (event) => {
     const filename = key.split("/").pop();
     console.log(`Processing s3://${bucket}/${key}`);
 
-    const image = await prepareImage(await getObjectBytes(bucket, key));
+    const source = await prepareSource(await getObjectBytes(bucket, key), key);
 
-    // Step 1: image -> MARCXML
-    const marcXml = await generateMarcXml(image, filename);
+    // Step 1: image or PDF -> MARCXML
+    const marcXml = await generateMarcXml(source, filename);
     await s3.send(new PutObjectCommand({
       Bucket: bucket, Key: marcKey, Body: marcXml, ContentType: "application/marcxml+xml; charset=utf-8",
     }));
     console.log(`Wrote s3://${bucket}/${marcKey}`);
 
     // Step 2: MARCXML -> quality assessment
-    const { rating, text } = await assessMarcXml(marcXml, image);
+    const { rating, text } = await assessMarcXml(marcXml, source);
     await s3.send(new PutObjectCommand({
       Bucket: bucket, Key: assessmentKey, Body: text, ContentType: "text/plain; charset=utf-8",
       Metadata: { "quality-rating": rating },

@@ -2,6 +2,10 @@
 
 This is a project where we manage configurations and scripts related to our "Enhancing Description" exploration project.
 
+When an object is uploaded to the S3 bucket, a Lambda function sends it to Claude (on Amazon Bedrock) to generate a MARC record (`<name>.marcxml`), then has Claude grade that record against the rubrics and saves the result (`<name>-assessment.txt`) next to it.
+
+Supported upload types: `.jpg`, `.jpeg`, `.png`, `.tif`, `.tiff`, and `.pdf`. Images are normalized to JPEG before being sent to Claude; PDFs are base64-encoded and sent as-is.
+
 # Deploying with SAM
 
 This project uses the AWS Serverless Application Model (SAM) for deployment.
@@ -33,11 +37,11 @@ NOTE: This is not the exact command that you will use! More arguments are needed
 When you run this, you'll be prompted for some values. Here are some example values that you could use (and any blank values use the default values shown in brackets):
 
 ```
-Stack Name [sam-app]: example-stack-name
+Stack Name [sam-app]: culai-avery-index-desc
 AWS Region [us-east-1]:
-Parameter BucketName []: example-bucket-name
-Parameter GeneratorModelId []: global.anthropic.claude-sonnet-5-5
-Parameter AssessorModelId []: global.anthropic.claude-opus-5-5
+Parameter BucketName []: culai-avery-index-desc
+Parameter GeneratorModelId []: us.anthropic.claude-sonnet-5-5
+Parameter AssessorModelId []: us.anthropic.claude-opus-5-5
 Parameter RubricPrefix [rubrics/]:
 #Shows you resources changes to be deployed and require a 'Y' to initiate deploy
 Confirm changes before deploy [y/N]:
@@ -56,7 +60,7 @@ In case above where you see something like "[y/N]", this means that options incl
 
 **Also important:** We are delegating permission assignment to an AWS role, so you'll need to run deployment using a profile that assumes the correct role. So a real deployment operation command will look something like this:
 
-`sam deploy --profile enhancing-description-deployer-role --guided`
+`sam deploy --profile culai-avery-index-desc-deployer-role --guided`
 
 This assumes that you have a local ~/.aws/config that contains entries like this:
 
@@ -67,10 +71,10 @@ This assumes that you have a local ~/.aws/config that contains entries like this
 region = us-east-1
 output = json
 
-# Your profile where you assume a role that's allowed to deploy the enhancing-description stack
+# Your profile where you assume a role that's allowed to deploy the culai-avery-index-desc stack
 # Note: "000000000000" is a placeholder for your actual account ID.
-[profile enhancing-description-deployer-role]
-role_arn = arn:aws:iam::000000000000:role/enhancing-description-deployer-role
+[profile culai-avery-index-desc-deployer-role]
+role_arn = arn:aws:iam::000000000000:role/culai-avery-index-desc-deployer-role
 role_session_name = cli-session
 source_profile = someuser
 region = us-east-1
@@ -84,17 +88,17 @@ To delete the deployed stack, first make sure that the S3 bucket is EMPTY! This 
 
 Then run:
 
-`sam delete --profile enhancing-description-deployer-role`
+`sam delete --profile culai-avery-index-desc-deployer-role`
 
 ## You can tail the deployed stack logs to watch for progress or errors
 
-Assuming that your enhancing-description-deployer-role has been granted permission to view logs, you can run this command first to export your credentials to ENV variables:
+Assuming that your culai-avery-index-desc-deployer-role has been granted permission to view logs, you can run this command first to export your credentials to ENV variables:
 
-`eval "$(aws configure export-credentials --profile enhancing-description-deployer-role --format env)"`
+`eval "$(aws configure export-credentials --profile culai-avery-index-desc-deployer-role --format env)"`
 
 And then once those env variables are in place, you can run this right after to tail the logs of a specifically named stack:
 
-`sam logs --stack-name NAME-OF-YOUR-STACK --tail`
+`sam logs --stack-name culai-avery-index-desc --tail`
 
 ## Deploying Changes to an Existing Stack
 
@@ -104,7 +108,7 @@ Steps:
 
 1. Make your change locally in the `src/` directory and save.
 2. Run the build command: `sam build --use-container`
-3. Run the deploy command: `sam deploy sam deploy --profile PROFILE_NAME --guided`
+3. Run the deploy command: `sam deploy --profile culai-avery-index-desc-deployer-role --guided`
 4. Follow the prompts to complete deployment -- ideally using the same exact parameters that were supplied in early deployments to minimize changes to the stack. These should be provided in brackets if you saved the values in a `samconfig.toml` file.
 
-Sam, which uses cloud formation behind the scenes, will preserve unchanged resources and only modify those that need to be updated. In most cases for this project, the resources that will be modified are the: DrawingsBucket where users upload images and the lambda function that runs the javascript code.
+Sam, which uses cloud formation behind the scenes, will preserve unchanged resources and only modify those that need to be updated. In most cases for this project, the resources that will be modified are the: DrawingsBucket where users upload images and PDFs and the lambda function that runs the javascript code.

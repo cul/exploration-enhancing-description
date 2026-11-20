@@ -49,7 +49,7 @@ Resources:
               Resource:
                 - !Sub arn:aws:bedrock:*:${AWS::AccountId}:inference-profile/*
                 - arn:aws:bedrock:*::foundation-model/anthropic.*
-      # One event per image suffix: only images trigger the function,
+      # One event per image/PDF suffix: only source files trigger the function,
       # so the .marcxml and -assessment.txt outputs never cause a loop.
       Events:
         Jpg:  {Type: S3, Properties: {Bucket: !Ref DrawingsBucket, Events: s3:ObjectCreated:*, Filter: {S3Key: {Rules: [{Name: suffix, Value: .jpg}]}}}}
@@ -57,6 +57,7 @@ Resources:
         Png:  {Type: S3, Properties: {Bucket: !Ref DrawingsBucket, Events: s3:ObjectCreated:*, Filter: {S3Key: {Rules: [{Name: suffix, Value: .png}]}}}}
         Tif:  {Type: S3, Properties: {Bucket: !Ref DrawingsBucket, Events: s3:ObjectCreated:*, Filter: {S3Key: {Rules: [{Name: suffix, Value: .tif}]}}}}
         Tiff: {Type: S3, Properties: {Bucket: !Ref DrawingsBucket, Events: s3:ObjectCreated:*, Filter: {S3Key: {Rules: [{Name: suffix, Value: .tiff}]}}}}
+        Pdf:  {Type: S3, Properties: {Bucket: !Ref DrawingsBucket, Events: s3:ObjectCreated:*, Filter: {S3Key: {Rules: [{Name: suffix, Value: .pdf}]}}}}
       EventInvokeConfig:
         MaximumRetryAttempts: 1
         DestinationConfig:
