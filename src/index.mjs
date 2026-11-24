@@ -1,151 +1,156 @@
 /**
- * S3-triggered pipeline (Node.js Lambda):
- *   1. New architectural-drawing image or PDF lands in S3.
- *   2. Claude (Bedrock) describes it as a MARC record -> saved as <name>.marcxml
- *   3. Claude (Bedrock) grades that MARCXML against rubric documents -> saved as <name>-assessment.txt
+ * S3-triggered batch pipeline (Node.js Lambda).
+ *
+ * Triggered when a file named exactly "description-config.json" is uploaded. The folder that holds it is
+ * the batch folder (${batchPath}), which must contain:
+ *   - avery-indexing-manual.md
+ *   - rubrics.md
+ *   - input/*.pdf   (one or more PDFs)
+ *
+ * For each PDF:
+ *   1. Claude (Bedrock, marc_record_creation_model) creates a MARCXML record, which is validated and retried
+ *      up to marc_record_creation_retries times -> ${batchPath}/output/${pdfFileName}.marcxml
+ *   2. Claude (Bedrock, marc_record_assessment_model) assesses that record against rubrics.md
+ *      -> ${batchPath}/output/${pdfFileName}-assessment.md
+ *
+ * At the end: ${batchPath}/result.txt (status + token usage) and, if anything failed, ${batchPath}/errors.txt.
  */
 
-import { S3Client, GetObjectCommand, PutObjectCommand } from "@aws-sdk/client-s3";
-import { BedrockRuntimeClient, InvokeModelCommand, ConverseCommand } from "@aws-sdk/client-bedrock-runtime";
+import {
+  S3Client,
+  GetObjectCommand,
+  PutObjectCommand,
+  ListObjectsV2Command,
+} from "@aws-sdk/client-s3";
+import {
+  BedrockRuntimeClient,
+  InvokeModelCommand,
+} from "@aws-sdk/client-bedrock-runtime";
 import { XMLParser, XMLValidator } from "fast-xml-parser";
-import sharp from "sharp";
-import { readFile } from "node:fs/promises";
-import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { openSync, writeSync, closeSync, readFileSync } from "node:fs";
 
 // ---------------------------------------------------------------------------
-// Configuration (Lambda environment variables)
+// Constants
 // ---------------------------------------------------------------------------
-const GENERATOR_MODEL_ID = process.env.GENERATOR_MODEL_ID;           // Bedrock inference profile ID
-const ASSESSOR_MODEL_ID = process.env.ASSESSOR_MODEL_ID || GENERATOR_MODEL_ID;
-const RUBRIC_BUCKET = process.env.RUBRIC_BUCKET;
-const RUBRIC_PREFIX = process.env.RUBRIC_PREFIX || "rubrics/";
-const MAX_IMAGE_EDGE = parseInt(process.env.MAX_IMAGE_EDGE || "2000", 10);
-const BUNDLED_RUBRIC_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), "rubrics");
-const INCLUDE_IMAGE_IN_ASSESSMENT = (process.env.INCLUDE_IMAGE_IN_ASSESSMENT || "true").toLowerCase() === "true";
+const CONFIG_FILENAME = "description-config.json";
+const MANUAL_FILENAME = "avery-indexing-manual.md";
+const RUBRICS_FILENAME = "rubrics.md";
+const ERROR_LOG_PATH = "/tmp/process_error_log.txt";
 
-const IMAGE_SUFFIXES = [".jpg", ".jpeg", ".png", ".tif", ".tiff", ".webp", ".gif"];
-const PDF_SUFFIXES = [".pdf"];
-const SOURCE_SUFFIXES = [...IMAGE_SUFFIXES, ...PDF_SUFFIXES];
-const MAX_IMAGE_BYTES = 3_700_000; // stay under Bedrock's ~3.75 MB per-image limit
+const SUPPORTED_MODELS = [
+  "us.anthropic.claude-sonnet-5-5",
+  "us.anthropic.claude-opus-5-5",
+];
+const DEFAULT_RETRIES = 1;
+const MAX_TOKENS = 16000;
 const MARC_NS = "http://www.loc.gov/MARC21/slim";
-// Rubric files looked up under RUBRIC_PREFIX in S3, with fallback to the copies bundled in src/rubrics.
-const RUBRIC_FILES = ["excellent.docx", "good.docx", "poor.docx", "fail.docx"];
+
+const RESULT_SUCCESS = "Success";
+const RESULT_ERRORS = "Errors encountered - see errors.txt for details";
 
 const s3 = new S3Client({});
-const bedrock = new BedrockRuntimeClient({ maxAttempts: 4, retryMode: "adaptive" });
+const bedrock = new BedrockRuntimeClient({
+  maxAttempts: 4,
+  retryMode: "adaptive",
+});
 
 // ---------------------------------------------------------------------------
-// Prompts
+// Prompts (verbatim from the workflow spec)
 // ---------------------------------------------------------------------------
-const CATALOGER_SYSTEM = `You are an expert archival and visual-materials cataloger creating MARC 21 bibliographic records for architectural drawings.
+const getMarcCreationPrompt = (pdfFileName) =>
+  `I have included a file called "${MANUAL_FILENAME}". This manual is a guide for how to properly describe the content in a given document when creating a MARC catalog record for that document.
+I have also included a "${RUBRICS_FILENAME}" file, which contains guidelines for creating and assessing the quality of MARC records. There are four grades: Excellent, Good, Poor, and Fail. Examine this document as well.
+I have also included a file called "${pdfFileName}", which is a file that I want to describe in a new MARC record.
+What I want you to do:
+- Create a valid MARCXML record that describes the content given in "${pdfFileName}".
+- Refer to the "${RUBRICS_FILENAME}" and "${MANUAL_FILENAME}" files to create a MARC record with the best possible quality. The MARCXML output that you create will be evaluated at a later time using the Excellent, Good, Poor, or Fail tiers defined in "${RUBRICS_FILENAME}".
+- Return only MARCXML in your response.`;
 
-Output rules:
-- Respond with exactly one MARCXML <record> element in the namespace ${MARC_NS}, and nothing else (no prose, no markdown fences).
-- Include a <leader> with Leader/06 = "k" (two-dimensional nonprojectable graphic), Leader/07 = "m" or "c" as appropriate, and Leader/09 = "a" (UCS/Unicode). Use zeros for the record length and base address positions.
-- Include an 008 control field using the Visual Materials layout (type of visual material "l" for technical drawing where appropriate). Use "|" for positions you cannot determine.
-- Include an 007 field for nonprojected graphics where you can.
-- Escape XML special characters (&, <, >) in field content.
+const getMarcRetryPrompt = (errMessage) =>
+  `That output was not valid MARCXML (${errMessage}). Return only one corrected MARCXML <record> element.`;
 
-Content rules:
-- Transcribe titles, architect/firm names, project names, addresses, dates, sheet numbers, scales and other text exactly as they appear on the drawing (especially in the title block).
-- Supply a devised title in square brackets in 245 if no formal title appears.
-- Use 300 for extent and physical description; 255 for scale if stated; 520 for a summary of what is depicted (plan, elevation, section, detail, etc.).
-- Use 100/110 and 700/710 for architects, firms, delineators, with relator terms ($e) where clear.
-- Use 650 and 655 (e.g. Art & Architecture Thesaurus terms with $2 aat) for subject and genre/form.
-- Never invent facts. If something is inferred rather than read from the drawing, bracket it and/or explain it in a 500 note. If text is illegible, say so in a note rather than guessing.`;
-
-const ASSESSOR_SYSTEM = `You are a senior cataloging quality reviewer. You will be given rubric documents that define four quality levels for MARC records: excellent, good, poor, and fail. Apply those rubrics faithfully and consistently; they take precedence over your own preferences.
-
-Your response MUST begin with a single line in exactly this form:
-RATING: <excellent|good|poor|fail>
-
-After that line, give a concise justification that cites specific fields and specific rubric criteria, followed by a short list of the most important corrections that would raise the rating.`;
+const getAssessmentPrompt = (pdfFileName) => {
+  const marcFileName = `${pdfFileName}.marcxml`;
+  return `I have included a file called "${MANUAL_FILENAME}". This manual is a guide for how to properly describe the content in a given document when creating a MARC catalog record for that document.
+I have also included a "${RUBRICS_FILENAME}" file, which contains guidelines for creating and assessing the quality of MARC records. There are four grades: Excellent, Good, Poor, and Fail. Examine this document as well.
+I have also included a file called "${marcFileName}" that was generated by an LLM. "${marcFileName}" contains a MARCXML description of the included PDF document "${pdfFileName}".
+What I want you to do:
+- Create a written assessment of whether the "${marcFileName}" MARC record meets the Excellent, Good, Poor, or Fail tiers defined in "${RUBRICS_FILENAME}". In your analysis, also consider the content of the "${pdfFileName}" file that the "${marcFileName}" is describing, and also consider the "${MANUAL_FILENAME}" file that provides guidance about good cataloging practices. The assessment output should be formatted as Markdown.`;
+};
 
 // ---------------------------------------------------------------------------
-// Helpers
+// Process error log (temp file, kept open for the whole invocation)
+// ---------------------------------------------------------------------------
+class ErrorLog {
+  constructor(filePath) {
+    this.filePath = filePath;
+    this.fd = openSync(filePath, "w"); // truncate any leftover from a previous warm invocation
+    this.count = 0;
+  }
+
+  log(message) {
+    this.count += 1;
+    console.error(message);
+    writeSync(this.fd, `[${new Date().toISOString()}] ${message}\n`);
+  }
+
+  get hasErrors() {
+    return this.count > 0;
+  }
+
+  /** Close the file and return its contents. */
+  close() {
+    closeSync(this.fd);
+    return readFileSync(this.filePath, "utf-8");
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Token usage tally
+// ---------------------------------------------------------------------------
+class TokenTally {
+  constructor() {
+    this.byModel = {}; // modelId -> { requests, input, output }
+  }
+
+  add(modelId, inputTokens, outputTokens) {
+    const t = (this.byModel[modelId] ??= { requests: 0, input: 0, output: 0 });
+    t.requests += 1;
+    t.input += inputTokens;
+    t.output += outputTokens;
+  }
+
+  format() {
+    const models = Object.entries(this.byModel);
+    const total = models.reduce(
+      (acc, [, t]) => ({
+        requests: acc.requests + t.requests,
+        input: acc.input + t.input,
+        output: acc.output + t.output,
+      }),
+      { requests: 0, input: 0, output: 0 },
+    );
+    const lines = [
+      "Token usage:",
+      `  Total: input=${total.input} output=${total.output} (Bedrock requests: ${total.requests})`,
+    ];
+    for (const [modelId, t] of models) {
+      lines.push(
+        `  ${modelId}: input=${t.input} output=${t.output} (Bedrock requests: ${t.requests})`,
+      );
+    }
+    return lines.join("\n");
+  }
+}
+
+// ---------------------------------------------------------------------------
+// S3 helpers
 // ---------------------------------------------------------------------------
 async function getObjectBytes(bucket, key) {
-  const resp = await s3.send(new GetObjectCommand({ Bucket: bucket, Key: key }));
+  const resp = await s3.send(
+    new GetObjectCommand({ Bucket: bucket, Key: key }),
+  );
   return Buffer.from(await resp.Body.transformToByteArray());
-}
-
-/** Normalize any supported image (incl. large/CMYK/multi-page TIFF) to a JPEG Claude accepts. */
-async function prepareImage(raw) {
-  let quality = 92;
-  while (true) {
-    const data = await sharp(raw, { limitInputPixels: false, page: 0 })
-      .rotate() // honor EXIF orientation
-      .resize({ width: MAX_IMAGE_EDGE, height: MAX_IMAGE_EDGE, fit: "inside", withoutEnlargement: true })
-      .flatten({ background: "#ffffff" })
-      .jpeg({ quality, mozjpeg: true })
-      .toBuffer();
-    if (data.length <= MAX_IMAGE_BYTES || quality <= 50) {
-      return { kind: "image", mediaType: "image/jpeg", b64: data.toString("base64") };
-    }
-    quality -= 8;
-  }
-}
-
-/** PDFs are sent to Claude as-is, base64-encoded (assumes the PDF fits within the request limits). */
-function preparePdf(raw) {
-  // return { kind: "pdf", mediaType: "application/pdf", b64: raw.toString("base64") };
-  return { kind: "pdf", mediaType: "application/pdf", b64: raw };
-}
-
-/** Normalize an uploaded source file (image or PDF) into { kind, mediaType, b64 }. */
-async function prepareSource(raw, key) {
-  return PDF_SUFFIXES.some(s => key.toLowerCase().endsWith(s)) ? preparePdf(raw) : prepareImage(raw);
-}
-
-/** InvokeModel (Anthropic Messages format) content block for the source file. */
-function sourceContentBlock(source) {
-  const type = source.kind === "pdf" ? "document" : "image";
-  return { type, source: { type: "base64", media_type: source.mediaType, data: source.b64 } };
-}
-
-async function callClaude(modelId, system, messages, maxTokens = 8000) {
-  const body = {
-    anthropic_version: "bedrock-2023-05-31",
-    max_tokens: maxTokens,
-    system,
-    messages,
-  };
-  const resp = await bedrock.send(new InvokeModelCommand({
-    modelId,
-    contentType: "application/json",
-    accept: "application/json",
-    body: JSON.stringify(body),
-  }));
-  const payload = JSON.parse(new TextDecoder().decode(resp.body));
-  return (payload.content || []).filter(b => b.type === "text").map(b => b.text).join("");
-}
-
-/** Extract the <record>, check it is well-formed and structurally plausible MARCXML, return a full document. */
-function toMarcXmlDocument(text) {
-  const match = text.match(/<(?:marc:)?record\b[\s\S]*?<\/(?:marc:)?record>/);
-  if (!match) throw new Error("Response contained no <record> element");
-  let xml = match[0];
-
-  // Normalize an optional "marc:" prefix to the default namespace, and make sure the namespace is declared.
-  xml = xml.replace(/<(\/?)marc:/g, "<$1").replace(/\sxmlns:marc="[^"]*"/, "");
-  if (!/^<record[^>]*\sxmlns=/.test(xml)) xml = xml.replace(/^<record/, `<record xmlns="${MARC_NS}"`);
-
-  const valid = XMLValidator.validate(xml);
-  if (valid !== true) throw new Error(`XML is not well-formed: ${valid.err.msg} (line ${valid.err.line})`);
-
-  const parsed = new XMLParser({ ignoreAttributes: false, attributeNamePrefix: "", isArray: n => ["controlfield", "datafield", "subfield"].includes(n) }).parse(xml);
-  const rec = parsed.record;
-  const leader = typeof rec.leader === "string" ? rec.leader : String(rec.leader ?? "");
-  if (leader.length !== 24) throw new Error(`Leader must be 24 characters (got ${leader.length})`);
-  if (!(rec.controlfield || []).some(f => f.tag === "008")) throw new Error("Missing 008 control field");
-  if (!(rec.datafield || []).some(f => f.tag === "245")) throw new Error("Missing 245 title field");
-  for (const df of rec.datafield || []) {
-    if (!/^\d{3}$/.test(df.tag)) throw new Error(`Invalid datafield tag "${df.tag}"`);
-    if (!df.subfield?.length) throw new Error(`Datafield ${df.tag} has no subfields`);
-  }
-
-  return `<?xml version="1.0" encoding="UTF-8"?>\n<collection xmlns="${MARC_NS}">\n${xml}\n</collection>\n`;
 }
 
 /** Fetch an S3 object, or return null if it doesn't exist. */
@@ -158,79 +163,390 @@ async function getObjectBytesIfExists(bucket, key) {
   }
 }
 
-/**
- * Load each rubric in RUBRIC_FILES from s3://RUBRIC_BUCKET/RUBRIC_PREFIX<filename>,
- * falling back to the copy bundled in src/rubrics when the S3 object is missing.
- */
-async function loadRubricBlocks() {
-  const blocks = [];
-  for (const filename of RUBRIC_FILES) {
-    const key = `${RUBRIC_PREFIX}${filename}`;
-    let bytes = await getObjectBytesIfExists(RUBRIC_BUCKET, key);
-    if (bytes) {
-      console.log(`Using rubric s3://${RUBRIC_BUCKET}/${key}`);
-    } else {
-      console.log(`Rubric s3://${RUBRIC_BUCKET}/${key} not found; using bundled ${filename}`);
-      bytes = await readFile(path.join(BUNDLED_RUBRIC_DIR, filename));
+async function putText(bucket, key, body, contentType) {
+  await s3.send(
+    new PutObjectCommand({
+      Bucket: bucket,
+      Key: key,
+      Body: body,
+      ContentType: contentType,
+    }),
+  );
+  console.log(`Wrote s3://${bucket}/${key}`);
+}
+
+/** List the .pdf files directly inside `${prefix}input/` (not in nested subfolders). */
+async function listInputPdfKeys(bucket, inputPrefix) {
+  const keys = [];
+  let ContinuationToken;
+  do {
+    const resp = await s3.send(
+      new ListObjectsV2Command({
+        Bucket: bucket,
+        Prefix: inputPrefix,
+        ContinuationToken,
+      }),
+    );
+    for (const obj of resp.Contents || []) {
+      const rest = obj.Key.slice(inputPrefix.length);
+      if (rest && !rest.includes("/") && rest.toLowerCase().endsWith(".pdf")) {
+        keys.push(obj.Key);
+      }
     }
-    const name = `${filename.replace(/\.docx$/i, "")} rubric`; // e.g. "excellent rubric"
-    blocks.push({ document: { format: "docx", name, source: { bytes } } });
+    ContinuationToken = resp.IsTruncated
+      ? resp.NextContinuationToken
+      : undefined;
+  } while (ContinuationToken);
+  return keys.sort();
+}
+
+// ---------------------------------------------------------------------------
+// Config validation
+// ---------------------------------------------------------------------------
+/** Parse and validate description-config.json. Returns { config, errors }. */
+function parseConfig(bytes) {
+  const errors = [];
+  let raw;
+  try {
+    raw = JSON.parse(bytes.toString("utf-8"));
+  } catch (err) {
+    return { config: null, errors: [`${CONFIG_FILENAME} is not valid JSON: ${err.message}`] };
   }
-  // Some models reject a cache point directly after a document block, so end the cached prefix with text.
-  blocks.push({ text: "The four documents above are the rubrics (excellent, good, poor, fail)." });
-  blocks.push({ cachePoint: { type: "default" } }); // cache rubrics across invocations
-  return blocks;
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
+    return { config: null, errors: [`${CONFIG_FILENAME} must contain a JSON object`] };
+  }
+
+  for (const field of ["marc_record_creation_model", "marc_record_assessment_model"]) {
+    if (raw[field] === undefined) {
+      errors.push(`${CONFIG_FILENAME} is missing required field "${field}"`);
+    } else if (!SUPPORTED_MODELS.includes(raw[field])) {
+      errors.push(
+        `${CONFIG_FILENAME} field "${field}" has unsupported value ${JSON.stringify(raw[field])}. Supported models: ${SUPPORTED_MODELS.join(", ")}`,
+      );
+    }
+  }
+
+  let retries = DEFAULT_RETRIES;
+  if (raw.marc_record_creation_retries !== undefined) {
+    retries = raw.marc_record_creation_retries;
+    if (!Number.isInteger(retries) || retries < 0) {
+      errors.push(
+        `${CONFIG_FILENAME} field "marc_record_creation_retries" must be a non-negative integer (got ${JSON.stringify(retries)})`,
+      );
+    }
+  }
+
+  return {
+    config: {
+      creationModel: raw.marc_record_creation_model,
+      assessmentModel: raw.marc_record_assessment_model,
+      retries,
+    },
+    errors,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Bedrock helpers
+// ---------------------------------------------------------------------------
+function textDocumentBlock(title, text) {
+  return {
+    type: "document",
+    title,
+    source: { type: "text", media_type: "text/plain", data: text },
+  };
+}
+
+function pdfDocumentBlock(title, bytes) {
+  return {
+    type: "document",
+    title,
+    source: {
+      type: "base64",
+      media_type: "application/pdf",
+      data: bytes.toString("base64"),
+    },
+  };
+}
+
+/**
+ * Send one InvokeModel request (Anthropic Messages format). Every call is a fresh, self-contained request:
+ * no system prompt and no context beyond the messages passed in.
+ *
+ * Token usage is read from the `usage` object in the response body.
+ *
+ * Returns { content, text } where `content` is the full assistant content array (thinking blocks included,
+ * so it can be sent back unchanged in a follow-up turn) and `text` is the concatenated text output.
+ */
+async function invokeClaude(modelId, messages, tokens) {
+  const command = new InvokeModelCommand({
+    modelId,
+    contentType: "application/json",
+    accept: "application/json",
+    body: JSON.stringify({
+      anthropic_version: "bedrock-2023-05-31",
+      max_tokens: MAX_TOKENS,
+      messages,
+    }),
+  });
+
+  const resp = await bedrock.send(command);
+  const payload = JSON.parse(new TextDecoder().decode(resp.body));
+
+  // Cache fields are 0 today (no prompt caching); included so totals stay right if caching is added.
+  const usage = payload.usage || {};
+  const inputTokens =
+    (usage.input_tokens ?? 0) +
+    (usage.cache_creation_input_tokens ?? 0) +
+    (usage.cache_read_input_tokens ?? 0);
+  const outputTokens = usage.output_tokens ?? 0;
+  tokens.add(modelId, inputTokens, outputTokens);
+  console.log(
+    `${modelId}: input=${inputTokens} output=${outputTokens} stop_reason=${payload.stop_reason}`,
+  );
+
+  if (payload.stop_reason === "refusal") {
+    throw new Error(
+      `Model declined the request (stop_reason "refusal"${payload.stop_details?.category ? `, category "${payload.stop_details.category}"` : ""})`,
+    );
+  }
+
+  const content = payload.content || [];
+  const text = content
+    .filter((b) => b.type === "text")
+    .map((b) => b.text)
+    .join("");
+  if (payload.stop_reason === "max_tokens") {
+    console.warn(`${modelId}: response was cut off at max_tokens (${MAX_TOKENS})`);
+  }
+  return { content, text, stopReason: payload.stop_reason };
+}
+
+// ---------------------------------------------------------------------------
+// MARCXML validation
+// ---------------------------------------------------------------------------
+/** Extract the <record>, check it is well-formed and structurally plausible MARCXML, return a full document. */
+function toMarcXmlDocument(text) {
+  const match = text.match(/<(?:marc:)?record\b[\s\S]*?<\/(?:marc:)?record>/);
+  if (!match) throw new Error("Response contained no <record> element");
+  let xml = match[0];
+
+  // Normalize an optional "marc:" prefix to the default namespace, and make sure the namespace is declared.
+  xml = xml.replace(/<(\/?)marc:/g, "<$1").replace(/\sxmlns:marc="[^"]*"/, "");
+  if (!/^<record[^>]*\sxmlns=/.test(xml))
+    xml = xml.replace(/^<record/, `<record xmlns="${MARC_NS}"`);
+
+  const valid = XMLValidator.validate(xml);
+  if (valid !== true)
+    throw new Error(
+      `XML is not well-formed: ${valid.err.msg} (line ${valid.err.line})`,
+    );
+
+  const parsed = new XMLParser({
+    ignoreAttributes: false,
+    attributeNamePrefix: "",
+    isArray: (n) => ["controlfield", "datafield", "subfield"].includes(n),
+  }).parse(xml);
+  const rec = parsed.record;
+  const leader =
+    typeof rec.leader === "string" ? rec.leader : String(rec.leader ?? "");
+  if (leader.length !== 24)
+    throw new Error(`Leader must be 24 characters (got ${leader.length})`);
+  if (!(rec.controlfield || []).some((f) => f.tag === "008"))
+    throw new Error("Missing 008 control field");
+  if (!(rec.datafield || []).some((f) => f.tag === "245"))
+    throw new Error("Missing 245 title field");
+  for (const df of rec.datafield || []) {
+    if (!/^\d{3}$/.test(df.tag))
+      throw new Error(`Invalid datafield tag "${df.tag}"`);
+    if (!df.subfield?.length)
+      throw new Error(`Datafield ${df.tag} has no subfields`);
+  }
+
+  return `<?xml version="1.0" encoding="UTF-8"?>\n<collection xmlns="${MARC_NS}">\n${xml}\n</collection>\n`;
 }
 
 // ---------------------------------------------------------------------------
 // Pipeline steps
 // ---------------------------------------------------------------------------
-async function generateMarcXml(source, filename) {
-  const messages = [{
-    role: "user",
-    content: [
-      sourceContentBlock(source),
-      { type: "text", text: `Catalog this architectural drawing (source file: ${filename}). Return MARCXML only.` },
-    ],
-  }];
-  const text = await callClaude(GENERATOR_MODEL_ID, CATALOGER_SYSTEM, messages);
+/**
+ * Create a MARCXML record for one PDF. Retries up to `retries` times after the first attempt, re-sending the
+ * whole conversation plus the retry message each time. Returns the MARCXML document, or null (after
+ * logging an error) if no attempt produced valid MARCXML.
+ */
+async function createMarcRecord({ pdfFileName, pdfBytes, manual, rubrics, config, tokens, errorLog }) {
+  const messages = [
+    {
+      role: "user",
+      content: [
+        textDocumentBlock(MANUAL_FILENAME, manual),
+        textDocumentBlock(RUBRICS_FILENAME, rubrics),
+        pdfDocumentBlock(pdfFileName, pdfBytes),
+        { type: "text", text: getMarcCreationPrompt(pdfFileName) },
+      ],
+    },
+  ];
+
+  const maxAttempts = 1 + config.retries;
+  let lastError;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    if (attempt > 1) {
+      console.warn(
+        `${pdfFileName}: MARCXML attempt ${attempt - 1} invalid (${lastError.message}); retry ${attempt - 1} of ${config.retries}`,
+      );
+      messages.push({ role: "user", content: getMarcRetryPrompt(lastError.message) });
+    }
+    const { content, text } = await invokeClaude(config.creationModel, messages, tokens);
+    try {
+      return toMarcXmlDocument(text);
+    } catch (err) {
+      lastError = err;
+      // Keep the full assistant turn (including any thinking blocks) for the next retry.
+      messages.push({ role: "assistant", content });
+    }
+  }
+
+  errorLog.log(
+    `${pdfFileName}: unable to create a valid MARCXML record after ${maxAttempts} attempt(s) (initial attempt + ${config.retries} retr${config.retries === 1 ? "y" : "ies"}). Last validation error: ${lastError.message}. Skipping assessment for this file.`,
+  );
+  return null;
+}
+
+/** Assess a MARCXML record against rubrics.md. Returns the Markdown assessment text. */
+async function assessMarcRecord({ pdfFileName, pdfBytes, marcXml, manual, rubrics, config, tokens }) {
+  const messages = [
+    {
+      role: "user",
+      content: [
+        textDocumentBlock(MANUAL_FILENAME, manual),
+        textDocumentBlock(RUBRICS_FILENAME, rubrics),
+        pdfDocumentBlock(pdfFileName, pdfBytes),
+        textDocumentBlock(`${pdfFileName}.marcxml`, marcXml),
+        { type: "text", text: getAssessmentPrompt(pdfFileName) },
+      ],
+    },
+  ];
+  const { text } = await invokeClaude(config.assessmentModel, messages, tokens);
+  if (!text.trim()) throw new Error("Assessment response contained no text");
+  return text;
+}
+
+/** Run both steps for one PDF, logging (not throwing) any failure so the batch continues. */
+async function processPdf({ bucket, prefix, pdfKey, manual, rubrics, config, tokens, errorLog }) {
+  const pdfFileName = pdfKey.split("/").pop();
+  const marcKey = `${prefix}output/${pdfFileName}.marcxml`;
+  const assessmentKey = `${prefix}output/${pdfFileName}-assessment.md`;
+  console.log(`Processing s3://${bucket}/${pdfKey}`);
+
+  let pdfBytes;
   try {
-    return toMarcXmlDocument(text);
-  } catch (err) { // one repair attempt, telling Claude what went wrong
-    console.warn(`First MARCXML attempt failed (${err.message}); retrying`);
-    messages.push(
-      { role: "assistant", content: text },
-      { role: "user", content: `That output was not valid MARCXML (${err.message}). Return only one corrected MARCXML <record> element.` },
-    );
-    return toMarcXmlDocument(await callClaude(GENERATOR_MODEL_ID, CATALOGER_SYSTEM, messages));
+    pdfBytes = await getObjectBytes(bucket, pdfKey);
+  } catch (err) {
+    errorLog.log(`${pdfFileName}: could not read PDF from S3: ${err.message}`);
+    return;
+  }
+
+  // Step A: PDF -> MARCXML
+  let marcXml;
+  try {
+    marcXml = await createMarcRecord({ pdfFileName, pdfBytes, manual, rubrics, config, tokens, errorLog });
+  } catch (err) {
+    errorLog.log(`${pdfFileName}: MARC record creation request failed: ${err.name}: ${err.message}`);
+    return;
+  }
+  if (!marcXml) return;
+  try {
+    await putText(bucket, marcKey, marcXml, "application/marcxml+xml; charset=utf-8");
+  } catch (err) {
+    errorLog.log(`${pdfFileName}: could not save ${marcKey}: ${err.message}`);
+    return;
+  }
+
+  // Step B: MARCXML -> assessment
+  try {
+    const assessment = await assessMarcRecord({ pdfFileName, pdfBytes, marcXml, manual, rubrics, config, tokens });
+    await putText(bucket, assessmentKey, assessment, "text/markdown; charset=utf-8");
+  } catch (err) {
+    errorLog.log(`${pdfFileName}: assessment failed: ${err.name}: ${err.message}`);
   }
 }
 
-async function assessMarcXml(marcXml, source) {
-  // Uses the Converse API (rather than InvokeModel) because it accepts DOCX rubric documents natively.
-  const content = await loadRubricBlocks();
-  if (INCLUDE_IMAGE_IN_ASSESSMENT) {
-    content.push({ text: "The original drawing the record describes:" });
-    const bytes = Buffer.from(source.b64, "base64");
-    content.push(source.kind === "pdf"
-      ? { document: { format: "pdf", name: "original drawing", source: { bytes } } }
-      : { image: { format: "jpeg", source: { bytes } } });
-  }
-  content.push({ text: `Assess this MARC record (MARCXML) against the rubrics:\n\n${marcXml}` });
+/** Check required files and config. Returns { manual, rubrics, pdfKeys, config } or null after logging errors. */
+async function loadBatchInputs(bucket, prefix, errorLog) {
+  const [manualBytes, rubricsBytes, configBytes, pdfKeys] = await Promise.all([
+    getObjectBytesIfExists(bucket, `${prefix}${MANUAL_FILENAME}`),
+    getObjectBytesIfExists(bucket, `${prefix}${RUBRICS_FILENAME}`),
+    getObjectBytesIfExists(bucket, `${prefix}${CONFIG_FILENAME}`),
+    listInputPdfKeys(bucket, `${prefix}input/`),
+  ]);
 
-  const resp = await bedrock.send(new ConverseCommand({
-    modelId: ASSESSOR_MODEL_ID,
-    system: [{ text: ASSESSOR_SYSTEM }],
-    messages: [{ role: "user", content }],
-    inferenceConfig: { maxTokens: 4000 },
-  }));
-  const u = resp.usage || {};
-  console.log(`Assessor tokens: input=${u.inputTokens} cacheWrite=${u.cacheWriteInputTokens ?? 0} cacheRead=${u.cacheReadInputTokens ?? 0} output=${u.outputTokens}`);
-  let text = (resp.output?.message?.content || []).filter(b => b.text).map(b => b.text).join("");
-  const match = text.match(/RATING:\s*(excellent|good|poor|fail)\b/i);
-  const rating = match ? match[1].toLowerCase() : "fail";
-  if (!match) text = `RATING: fail\n(Assessor response did not contain a valid rating line.)\n\n${text}`;
-  return { rating, text };
+  let ok = true;
+  if (!manualBytes) {
+    errorLog.log(`Missing required file: ${prefix}${MANUAL_FILENAME}`);
+    ok = false;
+  }
+  if (!rubricsBytes) {
+    errorLog.log(`Missing required file: ${prefix}${RUBRICS_FILENAME}`);
+    ok = false;
+  }
+  if (pdfKeys.length === 0) {
+    errorLog.log(`No .pdf files found in ${prefix}input/`);
+    ok = false;
+  }
+
+  let config = null;
+  if (!configBytes) {
+    errorLog.log(`Could not read ${prefix}${CONFIG_FILENAME}`);
+    ok = false;
+  } else {
+    const parsed = parseConfig(configBytes);
+    for (const e of parsed.errors) errorLog.log(e);
+    if (parsed.errors.length) ok = false;
+    config = parsed.config;
+  }
+
+  if (!ok) return null;
+  return {
+    manual: manualBytes.toString("utf-8"),
+    rubrics: rubricsBytes.toString("utf-8"),
+    pdfKeys,
+    config,
+  };
+}
+
+async function runBatch(bucket, configKey) {
+  const batchPath = configKey.includes("/")
+    ? configKey.slice(0, configKey.lastIndexOf("/"))
+    : "";
+  const prefix = batchPath ? `${batchPath}/` : "";
+  console.log(`Starting batch at s3://${bucket}/${prefix}`);
+
+  const errorLog = new ErrorLog(ERROR_LOG_PATH);
+  const tokens = new TokenTally();
+
+  try {
+    const inputs = await loadBatchInputs(bucket, prefix, errorLog);
+    if (inputs) {
+      const { manual, rubrics, pdfKeys, config } = inputs;
+      console.log(
+        `Config: creation=${config.creationModel} retries=${config.retries} assessment=${config.assessmentModel}; ${pdfKeys.length} PDF(s)`,
+      );
+      for (const pdfKey of pdfKeys) {
+        await processPdf({ bucket, prefix, pdfKey, manual, rubrics, config, tokens, errorLog });
+      }
+    }
+  } catch (err) {
+    errorLog.log(`Unexpected error: ${err.name}: ${err.message}\n${err.stack}`);
+  } finally {
+    // Final step: close the error log and upload results. Runs even if something above threw.
+    const hasErrors = errorLog.hasErrors;
+    const errorText = errorLog.close();
+    if (hasErrors) {
+      await putText(bucket, `${prefix}errors.txt`, errorText, "text/plain; charset=utf-8");
+    }
+    const resultText = `${hasErrors ? RESULT_ERRORS : RESULT_SUCCESS}\n\n${tokens.format()}\n`;
+    await putText(bucket, `${prefix}result.txt`, resultText, "text/plain; charset=utf-8");
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -241,34 +557,12 @@ export const handler = async (event) => {
     const bucket = rec.s3.bucket.name;
     const key = decodeURIComponent(rec.s3.object.key.replace(/\+/g, " "));
 
-    // Defensive guard against re-triggering on our own outputs or on rubric files.
-    if (!SOURCE_SUFFIXES.some(s => key.toLowerCase().endsWith(s)) || key.startsWith(RUBRIC_PREFIX)) {
+    // The S3 suffix filter also matches e.g. "old-description-config.json"; only the exact name starts a batch.
+    if (key.split("/").pop() !== CONFIG_FILENAME) {
       console.log(`Skipping ${key}`);
       continue;
     }
-
-    const base = key.slice(0, key.lastIndexOf("."));
-    const marcKey = `${base}.marcxml`;
-    const assessmentKey = `${base}-assessment.txt`;
-    const filename = key.split("/").pop();
-    console.log(`Processing s3://${bucket}/${key}`);
-
-    const source = await prepareSource(await getObjectBytes(bucket, key), key);
-
-    // Step 1: image or PDF -> MARCXML
-    const marcXml = await generateMarcXml(source, filename);
-    await s3.send(new PutObjectCommand({
-      Bucket: bucket, Key: marcKey, Body: marcXml, ContentType: "application/marcxml+xml; charset=utf-8",
-    }));
-    console.log(`Wrote s3://${bucket}/${marcKey}`);
-
-    // Step 2: MARCXML -> quality assessment
-    const { rating, text } = await assessMarcXml(marcXml, source);
-    await s3.send(new PutObjectCommand({
-      Bucket: bucket, Key: assessmentKey, Body: text, ContentType: "text/plain; charset=utf-8",
-      Metadata: { "quality-rating": rating },
-    }));
-    console.log(`Wrote s3://${bucket}/${assessmentKey} (rating=${rating})`);
+    await runBatch(bucket, key);
   }
   return { status: "ok" };
 };

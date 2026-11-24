@@ -1,26 +1,19 @@
 AWSTemplateFormatVersion: "2010-09-09"
 Transform: AWS::Serverless-2016-10-31
-Description: Architectural drawing -> MARCXML record -> quality assessment, using Claude on Amazon Bedrock
+Description: Batch PDF -> MARCXML record -> quality assessment, using Claude on Amazon Bedrock. A batch starts when description-config.json is uploaded to a batch folder.
 
 Parameters:
   BucketName:
     Type: String
-    Description: Globally unique name for the drawings bucket (created by this stack)
-  GeneratorModelId:
-    Type: String
-    Description: Bedrock inference profile ID for the cataloging step (e.g. a us. or global. Claude Sonnet/Opus profile)
-  AssessorModelId:
-    Type: String
-    Description: Bedrock inference profile ID for the assessment step (can be the same as GeneratorModelId)
-  RubricPrefix:
-    Type: String
-    Default: rubrics/
+    Description: Globally unique name for the batch bucket (created by this stack)
 
 Globals:
   Function:
     Runtime: nodejs22.x
-    Timeout: 600
-    MemorySize: 2048
+    # Lambda's maximum. One invocation processes every PDF in a batch, so keep batches small enough
+    # to finish within 15 minutes.
+    Timeout: 900
+    MemorySize: 1024
 
 Resources:
   DrawingsBucket:
@@ -33,14 +26,9 @@ Resources:
     Properties:
       CodeUri: src/
       Handler: index.handler
-      Environment:
-        Variables:
-          GENERATOR_MODEL_ID: !Ref GeneratorModelId
-          ASSESSOR_MODEL_ID: !Ref AssessorModelId
-          RUBRIC_BUCKET: !Ref BucketName
-          RUBRIC_PREFIX: !Ref RubricPrefix
       Policies:
         # Built from the parameter (not !Ref DrawingsBucket) to avoid a circular dependency.
+        # Includes s3:ListBucket, needed to find the PDFs in each batch's input/ folder.
         - S3CrudPolicy:
             BucketName: !Ref BucketName
         - Statement:
@@ -49,17 +37,23 @@ Resources:
               Resource:
                 - !Sub arn:aws:bedrock:*:${AWS::AccountId}:inference-profile/*
                 - arn:aws:bedrock:*::foundation-model/anthropic.*
-      # One event per image/PDF suffix: only source files trigger the function,
-      # so the .marcxml and -assessment.txt outputs never cause a loop.
+      # Only description-config.json starts a batch. Uploading the manual, rubrics, or PDFs does not trigger
+      # the function, and neither do the outputs it writes (.marcxml, -assessment.md, result.txt, errors.txt).
+      # The suffix rule also matches names like "old-description-config.json"; the handler ignores those.
       Events:
-        Jpg:  {Type: S3, Properties: {Bucket: !Ref DrawingsBucket, Events: s3:ObjectCreated:*, Filter: {S3Key: {Rules: [{Name: suffix, Value: .jpg}]}}}}
-        Jpeg: {Type: S3, Properties: {Bucket: !Ref DrawingsBucket, Events: s3:ObjectCreated:*, Filter: {S3Key: {Rules: [{Name: suffix, Value: .jpeg}]}}}}
-        Png:  {Type: S3, Properties: {Bucket: !Ref DrawingsBucket, Events: s3:ObjectCreated:*, Filter: {S3Key: {Rules: [{Name: suffix, Value: .png}]}}}}
-        Tif:  {Type: S3, Properties: {Bucket: !Ref DrawingsBucket, Events: s3:ObjectCreated:*, Filter: {S3Key: {Rules: [{Name: suffix, Value: .tif}]}}}}
-        Tiff: {Type: S3, Properties: {Bucket: !Ref DrawingsBucket, Events: s3:ObjectCreated:*, Filter: {S3Key: {Rules: [{Name: suffix, Value: .tiff}]}}}}
-        Pdf:  {Type: S3, Properties: {Bucket: !Ref DrawingsBucket, Events: s3:ObjectCreated:*, Filter: {S3Key: {Rules: [{Name: suffix, Value: .pdf}]}}}}
+        DescriptionConfig:
+          Type: S3
+          Properties:
+            Bucket: !Ref DrawingsBucket
+            Events: s3:ObjectCreated:*
+            Filter:
+              S3Key:
+                Rules:
+                  - Name: suffix
+                    Value: description-config.json
       EventInvokeConfig:
-        MaximumRetryAttempts: 1
+        # No automatic retry: a retry would reprocess the whole batch and spend the tokens again.
+        MaximumRetryAttempts: 0
         DestinationConfig:
           OnFailure:
             Type: SQS

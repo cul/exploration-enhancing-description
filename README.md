@@ -2,9 +2,75 @@
 
 This is a project where we manage configurations and scripts related to our "Enhancing Description" exploration project.
 
-When an object is uploaded to the S3 bucket, a Lambda function sends it to Claude (on Amazon Bedrock) to generate a MARC record (`<name>.marcxml`), then has Claude grade that record against the rubrics and saves the result (`<name>-assessment.txt`) next to it.
+A Lambda function processes batches of PDFs uploaded to the S3 bucket. For each PDF, an LLM (on Amazon Bedrock) generates a MARC record (`.marcxml`), then a second request has another LLM assess that record against our rubrics (`-assessment.md`).
 
-Supported upload types: `.jpg`, `.jpeg`, `.png`, `.tif`, `.tiff`, and `.pdf`. Images are normalized to JPEG before being sent to Claude; PDFs are base64-encoded and sent as-is.
+# Running a batch
+
+## Step 1: Upload the batch files (do NOT upload `description-config.json` yet)
+
+Create a new folder anywhere in the bucket (you choose the name) and upload:
+
+- `avery-indexing-manual.md` – the Avery Indexing Manual, describing the rules for analyzing PDFs and generating MARC records.
+- `rubrics.md` – the rubric describing the possible ratings: Fail, Poor, Good, Excellent.
+- `input/` – a subfolder containing one or more `.pdf` files. One MARC file and one assessment file are generated per PDF. Only PDFs directly inside `input/` are processed (not nested subfolders).
+
+## Step 2: Upload `description-config.json` to the same folder
+
+This file is the "starting gun." Uploading it starts processing, so all other files must already be in place. Template:
+
+```json
+{
+  "marc_record_creation_model": "us.anthropic.claude-sonnet-5-5",
+  "marc_record_creation_retries": 1,
+  "marc_record_assessment_model": "us.anthropic.claude-opus-5-5"
+}
+```
+
+Required fields:
+
+- `marc_record_creation_model` – the Bedrock model used to generate each MARCXML file.
+- `marc_record_assessment_model` – the Bedrock model used for assessment.
+
+Optional fields:
+
+- `marc_record_creation_retries` – how many times Claude retries after an attempt that didn't produce valid MARCXML. Must be a whole number of 0 or more. Default: `1`.
+
+Supported models (for either field):
+
+- `us.anthropic.claude-sonnet-5-5`
+- `us.anthropic.claude-opus-5-5`
+
+Only a file named exactly `description-config.json` starts a batch. Re-uploading it to the same folder runs the batch again and overwrites its outputs.
+
+## Step 3 (automated): What the Lambda does
+
+1. Checks that `avery-indexing-manual.md`, `rubrics.md`, and at least one `input/*.pdf` exist, and that `description-config.json` is valid. If anything is wrong, it logs every problem and stops without calling any model.
+2. For each PDF:
+   - Sends the manual, the rubrics, and the PDF to `marc_record_creation_model` and validates the returned MARCXML. If the MARCXML is invalid, it retries up to `marc_record_creation_retries` times, re-sending the conversation along with the validation error.
+   - Saves a valid record to `output/<pdf file name>.marcxml`. If every attempt is invalid, it logs the error, skips the assessment for that PDF, and continues with the next PDF.
+   - Sends the manual, the rubrics, the PDF, and the `.marcxml` file to `marc_record_assessment_model`, and saves the Markdown reply to `output/<pdf file name>-assessment.md`.
+   - Each request is isolated: no system prompt, and no context from other PDFs or steps.
+3. Writes the batch results:
+   - `result.txt` – always written. Contains `Success` or `Errors encountered - see errors.txt for details`, plus input/output token totals (overall and per model). Token counts include failed attempts.
+   - `errors.txt` – written only if any errors were logged.
+
+Example batch folder after a run:
+
+```
+my-batch/
+├── avery-indexing-manual.md
+├── rubrics.md
+├── description-config.json
+├── input/
+│   └── article-1.pdf
+├── output/
+│   ├── article-1.pdf.marcxml
+│   └── article-1.pdf-assessment.md
+├── result.txt
+└── errors.txt        (only if there were errors)
+```
+
+**Batch size:** a batch runs in a single Lambda invocation, which has a 15-minute limit. Keep batches small enough to finish in that time. If a run times out, `result.txt` may not be written, and the failed event goes to the stack's SQS failure queue. AWS does not retry a failed batch automatically.
 
 # Deploying with SAM
 
@@ -40,9 +106,6 @@ When you run this, you'll be prompted for some values. Here are some example val
 Stack Name [sam-app]: culai-avery-index-desc
 AWS Region [us-east-1]:
 Parameter BucketName []: culai-avery-index-desc
-Parameter GeneratorModelId []: us.anthropic.claude-sonnet-5-5
-Parameter AssessorModelId []: us.anthropic.claude-opus-5-5
-Parameter RubricPrefix [rubrics/]:
 #Shows you resources changes to be deployed and require a 'Y' to initiate deploy
 Confirm changes before deploy [y/N]:
 #SAM needs permission to be able to create roles to connect to the resources in your template
@@ -111,4 +174,6 @@ Steps:
 3. Run the deploy command: `sam deploy --profile culai-avery-index-desc-deployer-role --guided`
 4. Follow the prompts to complete deployment -- ideally using the same exact parameters that were supplied in early deployments to minimize changes to the stack. These should be provided in brackets if you saved the values in a `samconfig.toml` file.
 
-Sam, which uses cloud formation behind the scenes, will preserve unchanged resources and only modify those that need to be updated. In most cases for this project, the resources that will be modified are the: DrawingsBucket where users upload images and PDFs and the lambda function that runs the javascript code.
+**Note for stacks deployed before the batch workflow:** the `GeneratorModelId`, `AssessorModelId`, and `RubricPrefix` parameters were removed (models are now set per batch in `description-config.json`). If your `samconfig.toml` still lists them in `parameter_overrides`, delete them, or the deploy may fail with an error that those parameters don't exist in the template.
+
+Sam, which uses cloud formation behind the scenes, will preserve unchanged resources and only modify those that need to be updated. In most cases for this project, the resources that will be modified are the DrawingsBucket (where batches are uploaded) and the Lambda function that runs the JavaScript code.
