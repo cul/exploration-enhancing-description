@@ -2,7 +2,7 @@
 
 This is a project where we manage configurations and scripts related to our "Enhancing Description" exploration project.
 
-A Lambda function processes batches of PDFs uploaded to the S3 bucket. For each PDF, an LLM (on Amazon Bedrock) generates a MARC record (`.marcxml`), then a second request has another LLM assess that record against our rubrics (`-assessment.md`).
+An AWS Step Functions state machine processes batches of PDFs uploaded to the S3 bucket. For each PDF, an LLM (on Amazon Bedrock) generates a MARC record (`.marcxml`), then a second request has another LLM assess that record against our rubrics (`-assessment.md`).
 
 # Running a batch
 
@@ -42,17 +42,35 @@ Supported models (for either field):
 
 Only a file named exactly `description-config.json` starts a batch. Re-uploading it to the same folder runs the batch again and overwrites its outputs.
 
-## Step 3 (automated): What the Lambda does
+## Step 3 (automated): What the state machine does
 
-1. Checks that `avery-indexing-manual.md`, `rubrics.md`, and at least one `input/*.pdf` exist, and that `description-config.json` is valid. If anything is wrong, it logs every problem and stops without calling any model.
-2. For each PDF:
+Uploading `description-config.json` sends an S3 event to EventBridge, which starts an execution of the `BatchStateMachine` Step Functions state machine. It runs three Lambda functions (all in `src/index.mjs`):
+
+```
+description-config.json uploaded ──► EventBridge rule
+        ▼
+PrepareBatch ──(invalid batch)──────────────────────┐
+        ▼                                           │
+ProcessPdfs (Map: one ProcessPdf Lambda per PDF,    │
+             up to 3 at a time)                     │
+        ▼                                           ▼
+FinalizeBatch  ◄────────────────────────────────────┘
+```
+
+![step-function-diagram](step-function-diagram.png)
+
+1. **PrepareBatch** checks that `avery-indexing-manual.md`, `rubrics.md`, and at least one `input/*.pdf` exist, and that `description-config.json` is valid. If anything is wrong, it records every problem and the state machine skips straight to FinalizeBatch without calling any model.
+2. **ProcessPdf** runs once per PDF, up to 3 at the same time. Each run has its own 15-minute Lambda limit.
    - Sends the manual, the rubrics, and the PDF to `marc_record_creation_model` and validates the returned MARCXML. If the MARCXML is invalid, it retries up to `marc_record_creation_retries` times, re-sending the conversation along with the validation error.
-   - Saves a valid record to `output/<pdf file name>.marcxml`. If every attempt is invalid, it logs the error, skips the assessment for that PDF, and continues with the next PDF.
+   - Saves a valid record to `output/<pdf file name>.marcxml`. If every attempt is invalid, it records the error and skips the assessment for that PDF.
    - Sends the manual, the rubrics, the PDF, and the `.marcxml` file to `marc_record_assessment_model`, and saves the Markdown reply to `output/<pdf file name>-assessment.md`.
    - Each request is isolated: no system prompt, and no context from other PDFs or steps.
-3. Writes the batch results:
+   - Errors and token counts are returned to the state machine, not written to S3. A failure with one PDF, including a Lambda timeout, never stops the others.
+3. **FinalizeBatch** runs once, after every PDF is done, and writes the batch results:
    - `result.txt` – always written. Contains `Success` or `Errors encountered - see errors.txt for details`, plus input/output token totals (overall and per model). Token counts include failed attempts.
-   - `errors.txt` – written only if any errors were logged.
+   - `errors.txt` – written only if any errors were recorded.
+
+To raise or lower how many PDFs run at once, change `MaxConcurrency` in `template.yaml` and redeploy. Higher is faster, but uses up Bedrock's per-minute token quota faster.
 
 Example batch folder after a run:
 
@@ -70,7 +88,11 @@ my-batch/
 └── errors.txt        (only if there were errors)
 ```
 
-**Batch size:** a batch runs in a single Lambda invocation, which has a 15-minute limit. Keep batches small enough to finish in that time. If a run times out, `result.txt` may not be written, and the failed event goes to the stack's SQS failure queue. AWS does not retry a failed batch automatically.
+## Watching a batch
+
+In the AWS console, open **Step Functions → State machines → BatchStateMachine…** to see each batch as an execution. The graph shows which step is running or failed. In the ProcessPdfs step you can open each PDF's run to see its input, output, and errors.
+
+**Limits:** a batch as a whole has no time limit, but each PDF must finish within 15 minutes. A PDF that runs out of time is recorded in `errors.txt`. Tokens it used before the timeout are not included in `result.txt`. Failed batches are not retried automatically; rerun one by uploading `description-config.json` again.
 
 # Deploying with SAM
 
@@ -78,7 +100,7 @@ This project uses the AWS Serverless Application Model (SAM) for deployment.
 
 `sam` is the command-line tool for the AWS Serverless Application Model (SAM), a free, open-source framework from AWS for building and deploying serverless applications like this one.
 
-The SAM configuration lives in our template.yaml file. SAM templates are an extension of AWS CloudFormation, AWS's infrastructure-as-code service. This template declares everything our pipeline needs (the S3 bucket, the Lambda function, its permissions, the S3 triggers, and the failure queue). A plain CloudFormation script that accomplishes the same thing would be more complicated.
+The SAM configuration lives in our template.yaml file. SAM templates are an extension of AWS CloudFormation, AWS's infrastructure-as-code service. This template declares everything our pipeline needs (the S3 bucket, the three Lambda functions, the Step Functions state machine, the EventBridge trigger, and their permissions). A plain CloudFormation script that accomplishes the same thing would be more complicated.
 
 You can install SAM with Homebrew:
 
@@ -176,4 +198,6 @@ Steps:
 
 **Note for stacks deployed before the batch workflow:** the `GeneratorModelId`, `AssessorModelId`, and `RubricPrefix` parameters were removed (models are now set per batch in `description-config.json`). If your `samconfig.toml` still lists them in `parameter_overrides`, delete them, or the deploy may fail with an error that those parameters don't exist in the template.
 
-Sam, which uses cloud formation behind the scenes, will preserve unchanged resources and only modify those that need to be updated. In most cases for this project, the resources that will be modified are the DrawingsBucket (where batches are uploaded) and the Lambda function that runs the JavaScript code.
+Sam, which uses cloud formation behind the scenes, will preserve unchanged resources and only modify those that need to be updated. In most cases for this project, the resources that will be modified are the three Lambda functions that run the JavaScript code.
+
+**Note for stacks deployed before the Step Functions version:** the first deploy of this version removes the old single Lambda function (`MarcPipelineFunction`) and its SQS failure queue, switches the bucket's notifications from a direct Lambda trigger to EventBridge, and creates the three new Lambda functions, the state machine, and an EventBridge rule. The bucket and its contents are kept. If the deployer role's IAM permissions are restricted, it now also needs to manage the state machine (`<stack name>-batch`), the EventBridge rule (`<stack name>-config-uploaded`), and pass roles to `states.amazonaws.com` and `events.amazonaws.com`. Both names are set in `template.yaml` so the permissions can be scoped to `arn:aws:states:<region>:<account>:stateMachine:<stack name>-*` and `arn:aws:events:<region>:<account>:rule/<stack name>-*`.

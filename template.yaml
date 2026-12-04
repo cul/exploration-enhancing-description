@@ -1,6 +1,6 @@
 AWSTemplateFormatVersion: "2010-09-09"
 Transform: AWS::Serverless-2016-10-31
-Description: Batch PDF -> MARCXML record -> quality assessment, using Claude on Amazon Bedrock. A batch starts when description-config.json is uploaded to a batch folder.
+Description: Batch PDF -> MARCXML record -> quality assessment, using Claude on Amazon Bedrock. A Step Functions state machine runs each batch when description-config.json is uploaded to a batch folder.
 
 Parameters:
   BucketName:
@@ -10,25 +10,39 @@ Parameters:
 Globals:
   Function:
     Runtime: nodejs22.x
-    # Lambda's maximum. One invocation processes every PDF in a batch, so keep batches small enough
-    # to finish within 15 minutes.
-    Timeout: 900
-    MemorySize: 1024
+    CodeUri: src/
 
 Resources:
   DrawingsBucket:
     Type: AWS::S3::Bucket
     Properties:
       BucketName: !Ref BucketName
+      # Send this bucket's events to EventBridge, where the rule on BatchStateMachine picks up config uploads.
+      NotificationConfiguration:
+        EventBridgeConfiguration:
+          EventBridgeEnabled: true
 
-  MarcPipelineFunction:
+  # Step 1: check the batch folder and config, list the PDFs.
+  PrepareBatchFunction:
     Type: AWS::Serverless::Function
     Properties:
-      CodeUri: src/
-      Handler: index.handler
+      Handler: index.prepareBatch
+      Timeout: 120
+      MemorySize: 256
       Policies:
         # Built from the parameter (not !Ref DrawingsBucket) to avoid a circular dependency.
         # Includes s3:ListBucket, needed to find the PDFs in each batch's input/ folder.
+        - S3ReadPolicy:
+            BucketName: !Ref BucketName
+
+  # Step 2: one invocation per PDF. Each PDF gets the full 15-minute Lambda limit.
+  ProcessPdfFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: index.processPdf
+      Timeout: 900
+      MemorySize: 1024
+      Policies:
         - S3CrudPolicy:
             BucketName: !Ref BucketName
         - Statement:
@@ -37,35 +51,153 @@ Resources:
               Resource:
                 - !Sub arn:aws:bedrock:*:${AWS::AccountId}:inference-profile/*
                 - arn:aws:bedrock:*::foundation-model/anthropic.*
-      # Only description-config.json starts a batch. Uploading the manual, rubrics, or PDFs does not trigger
-      # the function, and neither do the outputs it writes (.marcxml, -assessment.md, result.txt, errors.txt).
-      # The suffix rule also matches names like "old-description-config.json"; the handler ignores those.
-      Events:
-        DescriptionConfig:
-          Type: S3
-          Properties:
-            Bucket: !Ref DrawingsBucket
-            Events: s3:ObjectCreated:*
-            Filter:
-              S3Key:
-                Rules:
-                  - Name: suffix
-                    Value: description-config.json
-      EventInvokeConfig:
-        # No automatic retry: a retry would reprocess the whole batch and spend the tokens again.
-        MaximumRetryAttempts: 0
-        DestinationConfig:
-          OnFailure:
-            Type: SQS
-            Destination: !GetAtt FailedDrawingsQueue.Arn
 
-  FailedDrawingsQueue:
-    Type: AWS::SQS::Queue
+  # Step 3: combine errors and token counts, write errors.txt and result.txt.
+  FinalizeBatchFunction:
+    Type: AWS::Serverless::Function
     Properties:
-      MessageRetentionPeriod: 1209600
+      Handler: index.finalizeBatch
+      Timeout: 60
+      MemorySize: 256
+      Policies:
+        - S3WritePolicy:
+            BucketName: !Ref BucketName
+
+  BatchStateMachine:
+    Type: AWS::Serverless::StateMachine
+    Properties:
+      # Fixed names (prefixed with the stack name) so the deployer role's permissions can be scoped to this
+      # project, e.g. arn:aws:states:...:stateMachine:culai-avery-index-desc-*
+      Name: !Sub ${AWS::StackName}-batch
+      Type: STANDARD
+      Policies:
+        - LambdaInvokePolicy:
+            FunctionName: !Ref PrepareBatchFunction
+        - LambdaInvokePolicy:
+            FunctionName: !Ref ProcessPdfFunction
+        - LambdaInvokePolicy:
+            FunctionName: !Ref FinalizeBatchFunction
+      # Only description-config.json starts a batch. Uploading the manual, rubrics, or PDFs does not, and
+      # neither do the outputs (.marcxml, -assessment.md, result.txt, errors.txt). The suffix rule also
+      # matches names like "old-description-config.json"; PrepareBatch ends the execution for those.
+      Events:
+        ConfigUploaded:
+          Type: EventBridgeRule
+          Properties:
+            RuleName: !Sub ${AWS::StackName}-config-uploaded
+            Pattern:
+              source: [aws.s3]
+              detail-type: [Object Created]
+              detail:
+                bucket:
+                  name: [!Ref BucketName]
+                object:
+                  key:
+                    - suffix: description-config.json
+      DefinitionSubstitutions:
+        PrepareBatchFunctionArn: !GetAtt PrepareBatchFunction.Arn
+        ProcessPdfFunctionArn: !GetAtt ProcessPdfFunction.Arn
+        FinalizeBatchFunctionArn: !GetAtt FinalizeBatchFunction.Arn
+      Definition:
+        Comment: Create and assess a MARCXML record for every PDF in a batch folder
+        StartAt: PrepareBatch
+        States:
+          PrepareBatch:
+            # Output: { skip, ok, bucket, prefix, config, pdfKeys, errors } -- pdfKeys array is iterated over by Map state ProcessPdfs
+            Type: Task
+            Resource: ${PrepareBatchFunctionArn}
+            Retry:
+              - ErrorEquals:
+                  [
+                    Lambda.ServiceException,
+                    Lambda.AWSLambdaException,
+                    Lambda.SdkClientException,
+                    Lambda.TooManyRequestsException,
+                  ]
+                IntervalSeconds: 2
+                MaxAttempts: 3
+                BackoffRate: 2
+            Next: CheckBatch
+
+          CheckBatch:
+            Type: Choice
+            Choices:
+              - Variable: $.skip
+                BooleanEquals: true
+                # If file uploaded wasn't description-config.json exactly, don't run our step functions --> go to State "Succeed" and exit
+                Next: NotABatch
+              - Variable: $.ok
+                BooleanEquals: false
+                Next: FinalizeBatch # invalid batch: write errors.txt and result.txt, process nothing
+            Default: ProcessPdfs
+
+          NotABatch:
+            Type: Succeed
+
+          ProcessPdfs:
+            # Output: { pdfKey, errors, tokens }
+            Type: Map
+            ItemsPath: $.pdfKeys
+            MaxConcurrency: 5 # Tweak this number - more is faster, but use bedrock's per-minute token quota quicker
+            ItemSelector: # input for script processPdf()
+              bucket.$: $.bucket
+              prefix.$: $.prefix
+              config.$: $.config
+              pdfKey.$: $$.Map.Item.Value # pdfKey
+            ItemProcessor:
+              ProcessorConfig:
+                Mode: INLINE
+              StartAt: ProcessPdf
+              States:
+                ProcessPdf:
+                  Type: Task
+                  Resource: ${ProcessPdfFunctionArn}
+                  # Only retry failures to start the Lambda. Errors inside it (Bedrock, S3, invalid MARC) are
+                  # returned as data, and re-running the whole PDF after a timeout would spend the tokens again.
+                  Retry:
+                    - ErrorEquals:
+                        [
+                          Lambda.ServiceException,
+                          Lambda.AWSLambdaException,
+                          Lambda.SdkClientException,
+                          Lambda.TooManyRequestsException,
+                        ]
+                      IntervalSeconds: 2
+                      MaxAttempts: 3
+                      BackoffRate: 2
+                  # If the Lambda itself fails (e.g. times out), record it for this PDF and keep going.
+                  Catch:
+                    - ErrorEquals: [States.ALL]
+                      ResultPath: $.failure
+                      Next: RecordFailure
+                  End: true
+                RecordFailure:
+                  Type: Pass
+                  Parameters:
+                    pdfKey.$: $.pdfKey
+                    failure.$: $.failure
+                  End: true
+            ResultPath: $.results # keep PrepareBatch's output and add the per-PDF results
+            Next: FinalizeBatch # Only proceeds after all pdfs processed
+
+          FinalizeBatch:
+            Type: Task
+            Resource: ${FinalizeBatchFunctionArn}
+            Retry:
+              - ErrorEquals:
+                  [
+                    Lambda.ServiceException,
+                    Lambda.AWSLambdaException,
+                    Lambda.SdkClientException,
+                    Lambda.TooManyRequestsException,
+                  ]
+                IntervalSeconds: 2
+                MaxAttempts: 3
+                BackoffRate: 2
+            End: true
 
 Outputs:
   Bucket:
     Value: !Ref DrawingsBucket
-  FailedQueueUrl:
-    Value: !Ref FailedDrawingsQueue
+  StateMachineArn:
+    Value: !Ref BatchStateMachine

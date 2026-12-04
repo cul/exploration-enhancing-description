@@ -1,24 +1,34 @@
 /**
- * S3-triggered batch pipeline (Node.js Lambda).
+ * Batch pipeline run by an AWS Step Functions state machine (see template.yaml). This one code bundle
+ * exports three Lambda handlers, one per step:
  *
- * Triggered when a file named exactly "description-config.json" is uploaded. The folder that holds it is
- * the batch folder (${batchPath}), which must contain:
- *   - avery-indexing-manual.md
- *   - rubrics.md
- *   - input/*.pdf   (one or more PDFs)
+ *   prepareBatch   – started when a file named exactly "description-config.json" is uploaded. The folder that
+ *                    holds it is the batch folder (${batchPath}), which must contain:
+ *                      - avery-indexing-manual.md
+ *                      - rubrics.md
+ *                      - input/*.pdf   (one or more PDFs)
+ *                    Checks those files, validates the config, and lists the PDFs.
  *
- * For each PDF:
- *   1. Claude (Bedrock, marc_record_creation_model) creates a MARCXML record, which is validated and retried
- *      up to marc_record_creation_retries times -> ${batchPath}/output/${pdfFileName}.marcxml
- *   2. Claude (Bedrock, marc_record_assessment_model) assesses that record against rubrics.md
- *      -> ${batchPath}/output/${pdfFileName}-assessment.md
+ *   processPdf     – run once per PDF (in parallel, via a Map state):
+ *                      1. Claude (Bedrock, marc_record_creation_model) creates a MARCXML record, validated and
+ *                         retried up to marc_record_creation_retries times
+ *                         -> ${batchPath}/output/${pdfFileName}.marcxml
+ *                      2. Claude (Bedrock, marc_record_assessment_model) assesses that record against rubrics.md
+ *                         -> ${batchPath}/output/${pdfFileName}-assessment.md
+ *                    Returns its errors and token usage instead of writing them anywhere.
  *
- * At the end: ${batchPath}/result.txt (status + token usage) and, if anything failed, ${batchPath}/errors.txt.
+ *   finalizeBatch  – runs once after every PDF is done (or right after prepareBatch if the batch is invalid).
+ *                    Combines all errors and token counts into ${batchPath}/result.txt and, if anything
+ *                    failed, ${batchPath}/errors.txt.
+ *
+ * Data passed between steps must stay under Step Functions' 256 KB limit, so only S3 keys, config values,
+ * error messages and token counts are passed – never file contents.
  */
 
 import {
   S3Client,
   GetObjectCommand,
+  HeadObjectCommand,
   PutObjectCommand,
   ListObjectsV2Command,
 } from "@aws-sdk/client-s3";
@@ -27,7 +37,6 @@ import {
   InvokeModelCommand,
 } from "@aws-sdk/client-bedrock-runtime";
 import { XMLParser, XMLValidator } from "fast-xml-parser";
-import { openSync, writeSync, closeSync, readFileSync } from "node:fs";
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -35,7 +44,6 @@ import { openSync, writeSync, closeSync, readFileSync } from "node:fs";
 const CONFIG_FILENAME = "description-config.json";
 const MANUAL_FILENAME = "avery-indexing-manual.md";
 const RUBRICS_FILENAME = "rubrics.md";
-const ERROR_LOG_PATH = "/tmp/process_error_log.txt";
 
 const SUPPORTED_MODELS = [
   "us.anthropic.claude-sonnet-5-5",
@@ -79,51 +87,99 @@ What I want you to do:
 };
 
 // ---------------------------------------------------------------------------
-// Process error log (temp file, kept open for the whole invocation)
+// Error and token collection (passed between steps as plain JSON)
 // ---------------------------------------------------------------------------
-class ErrorLog {
-  constructor(filePath) {
-    this.filePath = filePath;
-    this.fd = openSync(filePath, "w"); // truncate any leftover from a previous warm invocation
-    this.count = 0;
+/** Collects timestamped error messages for one step. `messages` is returned to Step Functions. */
+class ErrorList {
+  constructor() {
+    this.messages = [];
   }
 
   log(message) {
-    this.count += 1;
     console.error(message);
-    writeSync(this.fd, `[${new Date().toISOString()}] ${message}\n`);
-  }
-
-  get hasErrors() {
-    return this.count > 0;
-  }
-
-  /** Close the file and return its contents. */
-  close() {
-    closeSync(this.fd);
-    return readFileSync(this.filePath, "utf-8");
+    this.messages.push(`[${new Date().toISOString()}] ${message}`);
   }
 }
 
-// ---------------------------------------------------------------------------
-// Token usage tally
-// ---------------------------------------------------------------------------
+/**
+ * Turn a byte count into a short readable size, e.g. 512 -> "512 B", 1536 -> "1.5 KB", 2621440 -> "2.5 MB".
+ * Uses 1024 bytes per KB. Returns "unknown" for anything that isn't a non-negative number.
+ */
+function formatBytes(bytes) {
+  if (!Number.isFinite(bytes) || bytes < 0) return "unknown";
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  let value = bytes;
+  let unit = 0;
+  while (value >= 1024 && unit < units.length - 1) {
+    value /= 1024;
+    unit++;
+  }
+  return unit === 0 ? `${value} B` : `${value.toFixed(1)} ${units[unit]}`;
+}
+
+/** Token usage per model and item:
+ * { [modelId]: { requests, input, output },
+ *   [itemKey]: { requests, tokens } }. */
 class TokenTally {
   constructor() {
-    this.byModel = {}; // modelId -> { requests, input, output }
+    this.byModel = {};
+    this.byItem = {};
   }
 
-  add(modelId, inputTokens, outputTokens) {
+  add_by_model(modelId, inputTokens, outputTokens, requests = 1) {
     const t = (this.byModel[modelId] ??= { requests: 0, input: 0, output: 0 });
-    t.requests += 1;
+    t.requests += requests;
     t.input += inputTokens;
     t.output += outputTokens;
   }
 
+  // TODO A way to build the table for summary output
+  add_by_item(itemKey, inputTokens, outputTokens, requests = 1) {
+    const t = this.item_entry(itemKey);
+    t.requests += requests;
+    t.input += inputTokens;
+    t.output += outputTokens;
+  }
+
+  merge(tokens) {
+    this.merge_by_model(tokens.byModel);
+    this.merge_by_item(tokens.byItem);
+  }
+
+  /** Add another tally's `byModel` object (e.g. one returned by a processPdf step). */
+  merge_by_model(byModel) {
+    for (const [modelId, t] of Object.entries(byModel || {})) {
+      this.add_by_model(modelId, t.input ?? 0, t.output ?? 0, t.requests ?? 0);
+    }
+  }
+  merge_by_item(byItem) {
+    for (const [itemName, t] of Object.entries(byItem || {})) {
+      this.add_by_item(itemName, t.input ?? 0, t.output ?? 0, t.requests ?? 0);
+      this.set_item_size(itemName, t.size ?? 0);
+    }
+  }
+
+  /** Record an item's file size in bytes. Sizes are set, not added up like token counts. */
+  set_item_size(itemKey, bytes) {
+    this.item_entry(itemKey).size = bytes;
+  }
+
+  /** The byItem entry for itemKey, created with every field at 0 the first time. */
+  item_entry(itemKey) {
+    return (this.byItem[itemKey] ??= {
+      requests: 0,
+      size: 0,
+      input: 0,
+      output: 0,
+    });
+  }
+
+  // TODO: per-file data table
   format() {
     const models = Object.entries(this.byModel);
     const total = models.reduce(
       (acc, [, t]) => ({
+        // t is the { requests, input, output } object (value in the kv pairs of the byModel dict)
         requests: acc.requests + t.requests,
         input: acc.input + t.input,
         output: acc.output + t.output,
@@ -131,7 +187,7 @@ class TokenTally {
       { requests: 0, input: 0, output: 0 },
     );
     const lines = [
-      "Token usage:",
+      "Token usage by model:",
       `  Total: input=${total.input} output=${total.output} (Bedrock requests: ${total.requests})`,
     ];
     for (const [modelId, t] of models) {
@@ -140,6 +196,54 @@ class TokenTally {
       );
     }
     return lines.join("\n");
+  }
+
+  format_item_summary() {
+    const items = Object.entries(this.byItem);
+    const total = items.reduce(
+      (acc, [, t]) => ({
+        // t is the { requests, input, output } object (value in the kv pairs of the byModel dict)
+        requests: acc.requests + t.requests,
+        input: acc.input + t.input,
+        output: acc.output + t.output,
+      }),
+      { requests: 0, input: 0, output: 0 },
+    );
+    const lines = [
+      "Token usage by item:",
+      `  Total: input=${total.input} output=${total.output} (${Object.keys(this.byItem).length} Files processed) (Bedrock requests: ${total.requests})`,
+      "| File Name | Size | Total Tokens Used | Number of Requests | Input Tokens Used | Output Tokens Used |",
+      "| :--- | :---: | :---: | :---: | :---: | :---: | ",
+    ];
+    for (const [itemName, t] of items) {
+      lines.push(
+        `| ${itemName} | ${formatBytes(t.size)} | ${t.input + t.output} | ${t.requests} | ${t.input} | ${t.output} |`,
+      );
+    }
+    return lines.join("\n");
+  }
+
+  /** The byItem data as CSV, one row per file. Size is in raw bytes so spreadsheets can sort and sum it. */
+  format_csv() {
+    // Quote a field if it contains a comma, quote or line break; double any quotes inside it.
+    const field = (value) => {
+      const s = String(value);
+      return /[",\r\n]/.test(s) ? `"${s.replaceAll('"', '""')}"` : s;
+    };
+    const rows = [
+      [
+        "File Name",
+        "Size (bytes)",
+        "Total Tokens Used",
+        "Number of Requests",
+        "Input Tokens Used",
+        "Output Tokens Used",
+      ],
+    ];
+    for (const [itemName, t] of Object.entries(this.byItem)) {
+      rows.push([itemName, t.size, t.input + t.output, t.requests, t.input, t.output]);
+    }
+    return `${rows.map((row) => row.map(field).join(",")).join("\n")}\n`;
   }
 }
 
@@ -159,6 +263,27 @@ async function getObjectBytesIfExists(bucket, key) {
     return await getObjectBytes(bucket, key);
   } catch (err) {
     if (err.name === "NoSuchKey") return null;
+    throw err;
+  }
+}
+
+async function getObjectSize(bucket, key) {
+  try {
+    const obj = await s3.send(
+      new HeadObjectCommand({ Bucket: bucket, Key: key }),
+    );
+    return obj.ContentLength;
+  } catch (err) {
+    throw err;
+  }
+}
+
+async function objectExists(bucket, key) {
+  try {
+    await s3.send(new HeadObjectCommand({ Bucket: bucket, Key: key }));
+    return true;
+  } catch (err) {
+    if (err.name === "NotFound" || err.name === "NoSuchKey") return false;
     throw err;
   }
 }
@@ -200,6 +325,16 @@ async function listInputPdfKeys(bucket, inputPrefix) {
   return keys.sort();
 }
 
+/**
+ * S3 event notifications URL-encode object keys ("my batch" -> "my+batch"). AWS doesn't document whether the
+ * EventBridge version does too, so use the key as given if it exists, otherwise the decoded form.
+ */
+async function resolveEventKey(bucket, rawKey) {
+  const decoded = decodeURIComponent(rawKey.replace(/\+/g, " "));
+  if (decoded === rawKey || (await objectExists(bucket, rawKey))) return rawKey;
+  return decoded;
+}
+
 // ---------------------------------------------------------------------------
 // Config validation
 // ---------------------------------------------------------------------------
@@ -210,13 +345,22 @@ function parseConfig(bytes) {
   try {
     raw = JSON.parse(bytes.toString("utf-8"));
   } catch (err) {
-    return { config: null, errors: [`${CONFIG_FILENAME} is not valid JSON: ${err.message}`] };
+    return {
+      config: null,
+      errors: [`${CONFIG_FILENAME} is not valid JSON: ${err.message}`],
+    };
   }
   if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
-    return { config: null, errors: [`${CONFIG_FILENAME} must contain a JSON object`] };
+    return {
+      config: null,
+      errors: [`${CONFIG_FILENAME} must contain a JSON object`],
+    };
   }
 
-  for (const field of ["marc_record_creation_model", "marc_record_assessment_model"]) {
+  for (const field of [
+    "marc_record_creation_model",
+    "marc_record_assessment_model",
+  ]) {
     if (raw[field] === undefined) {
       errors.push(`${CONFIG_FILENAME} is missing required field "${field}"`);
     } else if (!SUPPORTED_MODELS.includes(raw[field])) {
@@ -273,12 +417,14 @@ function pdfDocumentBlock(title, bytes) {
  * Send one InvokeModel request (Anthropic Messages format). Every call is a fresh, self-contained request:
  * no system prompt and no context beyond the messages passed in.
  *
+ * We pass the itemKey of the record the prompt is related to as well, in order to track token usage on a per-item basis.
+ *
  * Token usage is read from the `usage` object in the response body.
  *
  * Returns { content, text } where `content` is the full assistant content array (thinking blocks included,
  * so it can be sent back unchanged in a follow-up turn) and `text` is the concatenated text output.
  */
-async function invokeClaude(modelId, messages, tokens) {
+async function invokeClaude(modelId, itemKey, messages, tokens) {
   const command = new InvokeModelCommand({
     modelId,
     contentType: "application/json",
@@ -300,9 +446,10 @@ async function invokeClaude(modelId, messages, tokens) {
     (usage.cache_creation_input_tokens ?? 0) +
     (usage.cache_read_input_tokens ?? 0);
   const outputTokens = usage.output_tokens ?? 0;
-  tokens.add(modelId, inputTokens, outputTokens);
+  tokens.add_by_model(modelId, inputTokens, outputTokens);
+  tokens.add_by_item(itemKey, inputTokens, outputTokens);
   console.log(
-    `${modelId}: input=${inputTokens} output=${outputTokens} stop_reason=${payload.stop_reason}`,
+    `${modelId}: input=${inputTokens} output=${outputTokens} stop_reason=${payload.stop_reason} for=${itemKey}`,
   );
 
   if (payload.stop_reason === "refusal") {
@@ -317,7 +464,9 @@ async function invokeClaude(modelId, messages, tokens) {
     .map((b) => b.text)
     .join("");
   if (payload.stop_reason === "max_tokens") {
-    console.warn(`${modelId}: response was cut off at max_tokens (${MAX_TOKENS})`);
+    console.warn(
+      `${modelId}: response was cut off at max_tokens (${MAX_TOKENS})`,
+    );
   }
   return { content, text, stopReason: payload.stop_reason };
 }
@@ -367,14 +516,22 @@ function toMarcXmlDocument(text) {
 }
 
 // ---------------------------------------------------------------------------
-// Pipeline steps
+// Per-PDF pipeline steps
 // ---------------------------------------------------------------------------
 /**
  * Create a MARCXML record for one PDF. Retries up to `retries` times after the first attempt, re-sending the
  * whole conversation plus the retry message each time. Returns the MARCXML document, or null (after
  * logging an error) if no attempt produced valid MARCXML.
  */
-async function createMarcRecord({ pdfFileName, pdfBytes, manual, rubrics, config, tokens, errorLog }) {
+async function createMarcRecord({
+  pdfFileName,
+  pdfBytes,
+  manual,
+  rubrics,
+  config,
+  tokens,
+  errors,
+}) {
   const messages = [
     {
       role: "user",
@@ -394,9 +551,17 @@ async function createMarcRecord({ pdfFileName, pdfBytes, manual, rubrics, config
       console.warn(
         `${pdfFileName}: MARCXML attempt ${attempt - 1} invalid (${lastError.message}); retry ${attempt - 1} of ${config.retries}`,
       );
-      messages.push({ role: "user", content: getMarcRetryPrompt(lastError.message) });
+      messages.push({
+        role: "user",
+        content: getMarcRetryPrompt(lastError.message),
+      });
     }
-    const { content, text } = await invokeClaude(config.creationModel, messages, tokens);
+    const { content, text } = await invokeClaude(
+      config.creationModel,
+      pdfFileName,
+      messages,
+      tokens,
+    );
     try {
       return toMarcXmlDocument(text);
     } catch (err) {
@@ -406,14 +571,22 @@ async function createMarcRecord({ pdfFileName, pdfBytes, manual, rubrics, config
     }
   }
 
-  errorLog.log(
+  errors.log(
     `${pdfFileName}: unable to create a valid MARCXML record after ${maxAttempts} attempt(s) (initial attempt + ${config.retries} retr${config.retries === 1 ? "y" : "ies"}). Last validation error: ${lastError.message}. Skipping assessment for this file.`,
   );
   return null;
 }
 
 /** Assess a MARCXML record against rubrics.md. Returns the Markdown assessment text. */
-async function assessMarcRecord({ pdfFileName, pdfBytes, marcXml, manual, rubrics, config, tokens }) {
+async function assessMarcRecord({
+  pdfFileName,
+  pdfBytes,
+  marcXml,
+  manual,
+  rubrics,
+  config,
+  tokens,
+}) {
   const messages = [
     {
       role: "user",
@@ -426,143 +599,253 @@ async function assessMarcRecord({ pdfFileName, pdfBytes, marcXml, manual, rubric
       ],
     },
   ];
-  const { text } = await invokeClaude(config.assessmentModel, messages, tokens);
+  const { text } = await invokeClaude(
+    config.assessmentModel,
+    pdfFileName,
+    messages,
+    tokens,
+  );
   if (!text.trim()) throw new Error("Assessment response contained no text");
   return text;
 }
 
-/** Run both steps for one PDF, logging (not throwing) any failure so the batch continues. */
-async function processPdf({ bucket, prefix, pdfKey, manual, rubrics, config, tokens, errorLog }) {
+/** Run both steps for one PDF, logging (not throwing) any failure. */
+async function runPdf({ bucket, prefix, pdfKey, config, tokens, errors }) {
   const pdfFileName = pdfKey.split("/").pop();
   const marcKey = `${prefix}output/${pdfFileName}.marcxml`;
   const assessmentKey = `${prefix}output/${pdfFileName}-assessment.md`;
   console.log(`Processing s3://${bucket}/${pdfKey}`);
 
-  let pdfBytes;
+  let manual, rubrics, pdfBytes;
   try {
-    pdfBytes = await getObjectBytes(bucket, pdfKey);
+    [manual, rubrics, pdfBytes] = await Promise.all([
+      getObjectBytes(bucket, `${prefix}${MANUAL_FILENAME}`).then((b) =>
+        b.toString("utf-8"),
+      ),
+      getObjectBytes(bucket, `${prefix}${RUBRICS_FILENAME}`).then((b) =>
+        b.toString("utf-8"),
+      ),
+      getObjectBytes(bucket, pdfKey), // TODO : Handle large pdfs (> 15 MB?)
+    ]);
   } catch (err) {
-    errorLog.log(`${pdfFileName}: could not read PDF from S3: ${err.message}`);
+    errors.log(
+      `${pdfFileName}: could not read input files from S3: ${err.name}: ${err.message}`,
+    );
     return;
   }
+  tokens.set_item_size(pdfFileName, pdfBytes.length);
 
   // Step A: PDF -> MARCXML
   let marcXml;
   try {
-    marcXml = await createMarcRecord({ pdfFileName, pdfBytes, manual, rubrics, config, tokens, errorLog });
+    marcXml = await createMarcRecord({
+      pdfFileName,
+      pdfBytes,
+      manual,
+      rubrics,
+      config,
+      tokens,
+      errors,
+    });
   } catch (err) {
-    errorLog.log(`${pdfFileName}: MARC record creation request failed: ${err.name}: ${err.message}`);
+    errors.log(
+      `${pdfFileName}: MARC record creation request failed: ${err.name}: ${err.message}`,
+    );
     return;
   }
   if (!marcXml) return;
   try {
-    await putText(bucket, marcKey, marcXml, "application/marcxml+xml; charset=utf-8");
+    await putText(
+      bucket,
+      marcKey,
+      marcXml,
+      "application/marcxml+xml; charset=utf-8",
+    );
   } catch (err) {
-    errorLog.log(`${pdfFileName}: could not save ${marcKey}: ${err.message}`);
+    errors.log(`${pdfFileName}: could not save ${marcKey}: ${err.message}`);
     return;
   }
 
   // Step B: MARCXML -> assessment
   try {
-    const assessment = await assessMarcRecord({ pdfFileName, pdfBytes, marcXml, manual, rubrics, config, tokens });
-    await putText(bucket, assessmentKey, assessment, "text/markdown; charset=utf-8");
+    const assessment = await assessMarcRecord({
+      pdfFileName,
+      pdfBytes,
+      marcXml,
+      manual,
+      rubrics,
+      config,
+      tokens,
+    });
+    await putText(
+      bucket,
+      assessmentKey,
+      assessment,
+      "text/markdown; charset=utf-8",
+    );
   } catch (err) {
-    errorLog.log(`${pdfFileName}: assessment failed: ${err.name}: ${err.message}`);
+    errors.log(
+      `${pdfFileName}: assessment failed: ${err.name}: ${err.message}`,
+    );
   }
 }
 
-/** Check required files and config. Returns { manual, rubrics, pdfKeys, config } or null after logging errors. */
-async function loadBatchInputs(bucket, prefix, errorLog) {
-  const [manualBytes, rubricsBytes, configBytes, pdfKeys] = await Promise.all([
-    getObjectBytesIfExists(bucket, `${prefix}${MANUAL_FILENAME}`),
-    getObjectBytesIfExists(bucket, `${prefix}${RUBRICS_FILENAME}`),
+/** Check required files and config. Returns { config, pdfKeys } (config is null if invalid); logs problems. */
+async function checkBatchInputs(bucket, prefix, errors) {
+  const [manualExists, rubricsExist, configBytes, pdfKeys] = await Promise.all([
+    objectExists(bucket, `${prefix}${MANUAL_FILENAME}`),
+    objectExists(bucket, `${prefix}${RUBRICS_FILENAME}`),
     getObjectBytesIfExists(bucket, `${prefix}${CONFIG_FILENAME}`),
     listInputPdfKeys(bucket, `${prefix}input/`),
   ]);
 
-  let ok = true;
-  if (!manualBytes) {
-    errorLog.log(`Missing required file: ${prefix}${MANUAL_FILENAME}`);
-    ok = false;
-  }
-  if (!rubricsBytes) {
-    errorLog.log(`Missing required file: ${prefix}${RUBRICS_FILENAME}`);
-    ok = false;
-  }
-  if (pdfKeys.length === 0) {
-    errorLog.log(`No .pdf files found in ${prefix}input/`);
-    ok = false;
-  }
+  if (!manualExists)
+    errors.log(`Missing required file: ${prefix}${MANUAL_FILENAME}`);
+  if (!rubricsExist)
+    errors.log(`Missing required file: ${prefix}${RUBRICS_FILENAME}`);
+  if (pdfKeys.length === 0)
+    errors.log(`No .pdf files found in ${prefix}input/`);
 
   let config = null;
   if (!configBytes) {
-    errorLog.log(`Could not read ${prefix}${CONFIG_FILENAME}`);
-    ok = false;
+    errors.log(`Could not read ${prefix}${CONFIG_FILENAME}`);
   } else {
     const parsed = parseConfig(configBytes);
-    for (const e of parsed.errors) errorLog.log(e);
-    if (parsed.errors.length) ok = false;
-    config = parsed.config;
+    for (const e of parsed.errors) errors.log(e);
+    if (parsed.errors.length === 0) config = parsed.config;
   }
-
-  if (!ok) return null;
-  return {
-    manual: manualBytes.toString("utf-8"),
-    rubrics: rubricsBytes.toString("utf-8"),
-    pdfKeys,
-    config,
-  };
+  return { config, pdfKeys };
 }
 
-async function runBatch(bucket, configKey) {
+// ---------------------------------------------------------------------------
+// Step Functions handlers
+// ---------------------------------------------------------------------------
+/**
+ * Step 1. Input: the EventBridge "Object Created" event for description-config.json.
+ * Output: { skip, ok, bucket, prefix, config, pdfKeys, errors }
+ *   skip – true if the uploaded file isn't exactly description-config.json (the state machine just ends)
+ *   ok   – false if the batch is invalid (the state machine goes straight to finalizeBatch)
+ */
+export const prepareBatch = async (event) => {
+  const bucket = event.detail.bucket.name;
+  const configKey = await resolveEventKey(bucket, event.detail.object.key);
+
+  // The EventBridge suffix rule also matches e.g. "old-description-config.json"; only the exact name starts a batch.
+  if (configKey.split("/").pop() !== CONFIG_FILENAME) {
+    console.log(`Skipping ${configKey}`);
+    return { skip: true };
+  }
+
   const batchPath = configKey.includes("/")
     ? configKey.slice(0, configKey.lastIndexOf("/"))
     : "";
   const prefix = batchPath ? `${batchPath}/` : "";
-  console.log(`Starting batch at s3://${bucket}/${prefix}`);
+  console.log(`Preparing batch at s3://${bucket}/${prefix}`);
 
-  const errorLog = new ErrorLog(ERROR_LOG_PATH);
-  const tokens = new TokenTally();
-
+  const errors = new ErrorList();
+  let config = null;
+  let pdfKeys = [];
   try {
-    const inputs = await loadBatchInputs(bucket, prefix, errorLog);
-    if (inputs) {
-      const { manual, rubrics, pdfKeys, config } = inputs;
-      console.log(
-        `Config: creation=${config.creationModel} retries=${config.retries} assessment=${config.assessmentModel}; ${pdfKeys.length} PDF(s)`,
-      );
-      for (const pdfKey of pdfKeys) {
-        await processPdf({ bucket, prefix, pdfKey, manual, rubrics, config, tokens, errorLog });
-      }
-    }
+    ({ config, pdfKeys } = await checkBatchInputs(bucket, prefix, errors));
   } catch (err) {
-    errorLog.log(`Unexpected error: ${err.name}: ${err.message}\n${err.stack}`);
-  } finally {
-    // Final step: close the error log and upload results. Runs even if something above threw.
-    const hasErrors = errorLog.hasErrors;
-    const errorText = errorLog.close();
-    if (hasErrors) {
-      await putText(bucket, `${prefix}errors.txt`, errorText, "text/plain; charset=utf-8");
-    }
-    const resultText = `${hasErrors ? RESULT_ERRORS : RESULT_SUCCESS}\n\n${tokens.format()}\n`;
-    await putText(bucket, `${prefix}result.txt`, resultText, "text/plain; charset=utf-8");
+    errors.log(
+      `Unexpected error while checking batch inputs: ${err.name}: ${err.message}`,
+    );
   }
+
+  const ok = errors.messages.length === 0;
+  if (ok) {
+    console.log(
+      `Config: creation=${config.creationModel} retries=${config.retries} assessment=${config.assessmentModel}; ${pdfKeys.length} PDF(s)`,
+    );
+  }
+  return {
+    skip: false,
+    ok,
+    bucket,
+    prefix,
+    config,
+    pdfKeys,
+    errors: errors.messages,
+  };
+};
+
+/**
+ * Step 2 (once per PDF, inside the Map state). Input: { bucket, prefix, config, pdfKey }.
+ * Output: { pdfKey, errors, tokens } – errors are returned, not thrown, so one PDF never stops the others.
+ */
+export const processPdf = async ({ bucket, prefix, config, pdfKey }) => {
+  const errors = new ErrorList();
+  const tokens = new TokenTally();
+  try {
+    await runPdf({ bucket, prefix, pdfKey, config, tokens, errors });
+  } catch (err) {
+    errors.log(
+      `${pdfKey.split("/").pop()}: unexpected error: ${err.name}: ${err.message}`,
+    );
+  }
+  return { pdfKey, errors: errors.messages, tokens: tokens };
+};
+
+/** Turn a Step Functions Catch result ({ Error, Cause }) into a readable message. */
+function describeStepFailure(failure) {
+  let detail = failure?.Cause ?? "";
+  try {
+    const cause = JSON.parse(detail);
+    detail = cause.errorMessage || cause.errorType || detail;
+  } catch {
+    // Cause isn't JSON (e.g. a timeout); use it as-is.
+  }
+  return `${failure?.Error ?? "Unknown error"}${detail ? `: ${detail}` : ""}`;
 }
 
-// ---------------------------------------------------------------------------
-// Lambda entry point
-// ---------------------------------------------------------------------------
-export const handler = async (event) => {
-  for (const rec of event.Records || []) {
-    const bucket = rec.s3.bucket.name;
-    const key = decodeURIComponent(rec.s3.object.key.replace(/\+/g, " "));
+/**
+ * Step 3. Input: prepareBatch's output, plus `results` (the Map state's array of processPdf outputs) when
+ * PDFs were processed. Writes errors.txt (if there are errors) and result.txt.
+ */
+export const finalizeBatch = async ({
+  bucket,
+  prefix,
+  errors = [],
+  results = [],
+}) => {
+  const allErrors = [...errors];
+  const tokens = new TokenTally();
 
-    // The S3 suffix filter also matches e.g. "old-description-config.json"; only the exact name starts a batch.
-    if (key.split("/").pop() !== CONFIG_FILENAME) {
-      console.log(`Skipping ${key}`);
+  for (const r of results) {
+    if (r.failure) {
+      // The processPdf Lambda itself failed (e.g. hit its 15-minute timeout) and the Map's Catch recorded it.
+      allErrors.push(
+        `[${new Date().toISOString()}] ${r.pdfKey.split("/").pop()}: processing step failed (${describeStepFailure(r.failure)}). Tokens used for this file before the failure are not included in result.txt.`,
+      );
       continue;
     }
-    await runBatch(bucket, key);
+    allErrors.push(...(r.errors || []));
+    tokens.merge(r.tokens); // todo
   }
-  return { status: "ok" };
+
+  const hasErrors = allErrors.length > 0;
+  if (hasErrors) {
+    await putText(
+      bucket,
+      `${prefix}errors.txt`,
+      `${allErrors.join("\n")}\n`,
+      "text/plain; charset=utf-8",
+    );
+  }
+  // Written before result.txt, so the batch's files are all there once result.txt appears.
+  await putText(
+    bucket,
+    `${prefix}breakdown.csv`,
+    tokens.format_csv(),
+    "text/csv; charset=utf-8",
+  );
+  const resultText = `${hasErrors ? RESULT_ERRORS : RESULT_SUCCESS}\n\n${tokens.format()}\n\n${tokens.format_item_summary()}\n`;
+  await putText(
+    bucket,
+    `${prefix}result.txt`,
+    resultText,
+    "text/plain; charset=utf-8",
+  );
+  return { hasErrors, errorCount: allErrors.length };
 };
