@@ -46,7 +46,6 @@ const MANUAL_FILENAME = "avery-indexing-manual.md";
 const RUBRICS_FILENAME = "rubrics.md";
 
 // Model ID -> on-demand Bedrock pricing in USD.
-// TODO: fill in the costs from the AWS Bedrock pricing page for the region in use.
 const SUPPORTED_MODELS = {
   "us.anthropic.claude-haiku-5-5": {
     estimatedCostPerMillionInputTokens: 0.10,
@@ -115,7 +114,7 @@ class ErrorList {
 
 /**
  * Turn a byte count into a short readable size, e.g. 512 -> "512 B", 1536 -> "1.5 KB", 2621440 -> "2.5 MB".
- * Uses 1024 bytes per KB. Returns "unknown" for anything that isn't a positive finite number.
+ * Uses 1024 bytes per KB. Returns "unknown" for anything that isn't a positive finite number or 0.
  */
 function formatBytes(bytes) {
   if (!Number.isFinite(bytes) || bytes < 0) return "unknown";
@@ -131,7 +130,7 @@ function formatBytes(bytes) {
 
 /**
  * Turn milliseconds into a short readable duration, e.g. 5000 -> "5s", 3725000 -> "1h 2m 5s".
- * Returns "unknown" for anything that isn't a positive finite number.
+ * Returns "unknown" for anything that isn't a positive finite number or 0.
  */
 function formatDuration(ms) {
   if (!Number.isFinite(ms) || ms < 0) return "unknown";
@@ -251,7 +250,7 @@ class ProcessingSummary {
     const items = Object.entries(this.byItem);
     const total = items.reduce(
       (acc, [, t]) => ({
-        // t is the { requests, input, output } object (value in the kv pairs of the byModel dict)
+        // t is the { requests, input, output } object (value in the kv pairs of the byItem dict)
         requests: acc.requests + t.requests,
         input: acc.input + t.input,
         output: acc.output + t.output,
@@ -262,7 +261,7 @@ class ProcessingSummary {
       "Token usage by item:",
       `  Total: input=${total.input} output=${total.output} (${Object.keys(this.byItem).length} Files processed) (Bedrock requests: ${total.requests})`,
       "| File Name | Size | Total Tokens Used | Number of Requests | Input Tokens Used | Output Tokens Used |",
-      "| :--- | :---: | :---: | :---: | :---: | :---: | ",
+      "| :--- | :---: | :---: | :---: | :---: | ---: |",
     ];
     for (const [itemName, t] of items) {
       lines.push(
@@ -309,12 +308,18 @@ class ProcessingSummary {
 
 /* For the given modelId and inputTokenCount, returns the estimated cost */
 const estimatedInputTokenCostForModel = (modelId, inputTokenCount) => {
-  return SUPPORTED_MODELS[modelId].estimatedCostPerMillionInputTokens * (inputTokenCount / 1_000_000);
+  const modelData = SUPPORTED_MODELS[modelId];
+  if (!modelData) { return 0; }
+
+  return modelData.estimatedCostPerMillionInputTokens * (inputTokenCount / 1_000_000).toFixed(4);
 }
 
 /* For the given modelId and inputTokenCount, returns the estimated cost */
-const estimatedOutputTokenCostForModel = (modelId, inputTokenCount) => {
-  return SUPPORTED_MODELS[modelId].estimatedCostPerMillionOutputTokens * (inputTokenCount / 1_000_000);
+const estimatedOutputTokenCostForModel = (modelId, outputTokenCount) => {
+  const modelData = SUPPORTED_MODELS[modelId];
+  if (!modelData) { return 0; }
+
+  return modelData.estimatedCostPerMillionOutputTokens * (outputTokenCount / 1_000_000).toFixed(4);
 }
 
 // ---------------------------------------------------------------------------
@@ -337,16 +342,17 @@ async function getObjectBytesIfExists(bucket, key) {
   }
 }
 
-async function getObjectSize(bucket, key) {
-  try {
-    const obj = await s3.send(
-      new HeadObjectCommand({ Bucket: bucket, Key: key }),
-    );
-    return obj.ContentLength;
-  } catch (err) {
-    throw err;
-  }
-}
+// TODO: Delete this unused function?
+// async function getObjectSize(bucket, key) {
+//   try {
+//     const obj = await s3.send(
+//       new HeadObjectCommand({ Bucket: bucket, Key: key }),
+//     );
+//     return obj.ContentLength;
+//   } catch (err) {
+//     throw err;
+//   }
+// }
 
 async function objectExists(bucket, key) {
   try {
