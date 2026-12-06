@@ -13,7 +13,7 @@ Globals:
     CodeUri: src/
 
 Resources:
-  DrawingsBucket:
+  BatchesBucket:
     Type: AWS::S3::Bucket
     Properties:
       BucketName: !Ref BucketName
@@ -28,9 +28,9 @@ Resources:
     Properties:
       Handler: index.prepareBatch
       Timeout: 120
-      MemorySize: 256
+      MemorySize: 256 # Can we lower this to 128?
       Policies:
-        # Built from the parameter (not !Ref DrawingsBucket) to avoid a circular dependency.
+        # Built from the parameter (not !Ref BatchesBucket) to avoid a circular dependency.
         # Includes s3:ListBucket, needed to find the PDFs in each batch's input/ folder.
         - S3ReadPolicy:
             BucketName: !Ref BucketName
@@ -40,8 +40,8 @@ Resources:
     Type: AWS::Serverless::Function
     Properties:
       Handler: index.processPdf
-      Timeout: 900
-      MemorySize: 1024
+      Timeout: 1800
+      MemorySize: 1024 # Can we lower this to 128?
       Policies:
         - S3CrudPolicy:
             BucketName: !Ref BucketName
@@ -58,7 +58,7 @@ Resources:
     Properties:
       Handler: index.finalizeBatch
       Timeout: 60
-      MemorySize: 256
+      MemorySize: 256 # Can we lower this to 128?
       Policies:
         - S3WritePolicy:
             BucketName: !Ref BucketName
@@ -202,6 +202,6 @@ Resources:
 
 Outputs:
   Bucket:
-    Value: !Ref DrawingsBucket
+    Value: !Ref BatchesBucket
   StateMachineArn:
     Value: !Ref BatchStateMachine

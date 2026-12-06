@@ -47,10 +47,11 @@ Optional fields:
 
 Supported models (for either the marc_record_creation_model or the marc_record_assessment_model field):
 
+- `us.anthropic.claude-haiku-5-5` (not recommended because analysis results are usually subpar)
 - `us.anthropic.claude-sonnet-5-5`
 - `us.anthropic.claude-opus-5-5`
 
-Only a file named exactly `description-config.json` triggers the process. And re-uploading the `description-config.json` as a replacement for an existing `description-config.json` file in the bucket will re-trigger the process and overwrites earlier file outputs.
+Only a file named exactly `description-config.json` triggers the process. And re-uploading the `description-config.json` as a replacement for an existing `description-config.json` file in the bucket will re-trigger the process and overwrite earlier file outputs.
 
 Note: Be careful when re-uploading a `description-config.json`, since ONLY file overwrites will occur during the next run (and file deletions will not).  Earlier files that aren't overwritten by the second run may still be present after a subsequent run (like an errors.txt file from an earlier run).  For this reason, replacing an existing `description-config.json` is not generally recommended, and is usually only done when testing or troubleshooting.
 
@@ -64,7 +65,7 @@ description-config.json uploaded ──► EventBridge rule
 PrepareBatch ───────(invalid batch)─────────────────┐
         ▼                                           │
 ProcessPdfs (Map: one ProcessPdf Lambda per PDF,    │
-             up to 3 at a time)                     │
+             up to 5 at a time)                     │
         ▼                                           ▼
 FinalizeBatch  ◄────────────────────────────────────┘
 ```
@@ -72,9 +73,9 @@ FinalizeBatch  ◄────────────────────�
 ![step-function-diagram](step-function-diagram.png)
 
 1. **PrepareBatch** checks that `avery-indexing-manual.md`, `rubrics.md`, and at least one `input/*.pdf` file exist, and that `description-config.json` is valid. If anything is wrong, it records a list of all errors and the state machine skips straight to FinalizeBatch without calling any model.
-2. **ProcessPdfs** invokes an underlying `ProcessPdf` Lambda once for every PDF inside the batch's `input` directory, processing up to 3 simultaneously.  Each `ProcessPdf` opteration does the following:
-   - Sends a MARCXML file generation prompt to the user-specified `marc_record_creation_model`, along with the PDF, `avery-indexing-manual.md`, and `rubrics.md` files. The returns MARCXML is syntactically validated, and if invalid the proces retries up to `marc_record_creation_retries` times.  A record of all previously sent and received LLM chat messages and the latest validation error are sent as context when a retry occurs.
-   - Saves a syntactically valid MARCXML record to `output/<pdf file name>.marcxml`. If a syncatically valid MARCXML record could not be generated, even after multiple retries, it records the final error and skips the assessment for that PDF.
+2. **ProcessPdfs** invokes an underlying `ProcessPdf` Lambda once for every PDF inside the batch's `input` directory, processing up to 5 simultaneously.  Each `ProcessPdf` operation does the following:
+   - Sends a MARCXML file generation prompt to the user-specified `marc_record_creation_model`, along with the PDF, `avery-indexing-manual.md`, and `rubrics.md` files. The returned MARCXML is syntactically validated, and if invalid the process retries up to `marc_record_creation_retries` times.  A record of all previously sent and received LLM chat messages and the latest validation error are sent as context when a retry occurs.
+   - Saves a syntactically valid MARCXML record to `output/<pdf file name>.marcxml`. If a syntactically valid MARCXML record could not be generated, even after multiple retries, it records the final error and skips the assessment for that PDF.
    - Sends a MARCXML assessment prompt to the user-specified `marc_record_assessment_model`, along with the original PDF, `avery-indexing-manual.md`, and `rubrics.md` files. The output from the LLM, which is a Markdown response that includes a quality tier score (Fail, Poor, Good, Excellent) and detailed explanation for the given score, is saved to `output/<pdf file name>-assessment.md`.
    - Errors and token counts from previous steps are independently collected and returned to the state machine so they can be written to a final report in a later step. Each individual PDF processing operation is isolated, and shares no state or context with other PDF processing operations. Any failure (or timeout) that arises during the processing of one PDF never interrupts the processing of other PDFs.
 3. **FinalizeBatch** runs once at the end, only after every individual PDF has been processed, and writes final report files to the S3 bucket:
@@ -116,7 +117,7 @@ In the AWS console, open **Step Functions → State machines → BatchStateMachi
 
 This project uses AWS SAM - the AWS Serverless Application Model - for deployment.  SAM is an open-source framework for building, testing, and deploying serverless applications on AWS.  It's an extension of AWS CloudFormation that's simpler to use than pure CloudFormation, and it's good for defining serverless resources like AWS Lambda functions and Step Function state machines.
 
-The `sam` command-line tool reads a `template.yaml` configuration file that we keep in our repository, and that template file lets us declaratively define what our AWS resource Stack should look like.  The declaractive definition lets us say what we want the final state our resource Stack to look like, and SAM and CloudFormation automatically take care of the step-by-step details of how to build it.  We don't need to script all of those steps ourselves.
+The `sam` command-line tool reads a `template.yaml` configuration file that we keep in our repository, and that template file lets us declaratively define what our AWS resource Stack should look like.  The declarative definition lets us say what we want the final state our resource Stack to look like, and SAM and CloudFormation automatically take care of the step-by-step details of how to build it.  We don't need to script all of those steps ourselves.
 
 Although it should technically be possible to set up the same resource Stack with pure CloudFormation, it would be more complicated.
 
@@ -126,7 +127,7 @@ On a Mac, you can install the SAM CLI with Homebrew:
 
 `brew install aws-sam-cli`
 
-Once you have SAM installed, you can run the commands below to build, deploy, and update, and delete your stack.
+Once you have SAM installed, you can run the commands below to build, deploy, update, and delete your stack.
 
 ## Build the project
 
@@ -207,7 +208,7 @@ If you add an IAM policy to your deployer role that grants it permission to view
 
     `sam logs --stack-name culai-avery-index-desc --tail`
 
-You might be wondering: Why do I need to export my credentials? Can't I just pass a `--profile` argument to `sam logs` instead? Using `--profile` might work if you're calling `sam logs` with a profile associated with a user who has permission to view the CloudWatch logs, but if your `--profile` performs **assumes a role** there seems to be an issue where the AWS credentials don't get passed properly by the `sam logs` command.  Exporting the credentials gets around that issue.
+You might be wondering: Why do I need to export my credentials? Can't I just pass a `--profile` argument to `sam logs` instead? Using `--profile` might work if you're calling `sam logs` with a profile associated with a user who has permission to view the CloudWatch logs, but if your `--profile` **assumes a role** there seems to be an issue where the AWS credentials don't get passed properly by the `sam logs` command.  Exporting the credentials gets around that issue.
 
 ## Deploying Changes to an Existing Stack
 
@@ -224,4 +225,4 @@ SAM, which uses cloud formation behind the scenes, will preserve unchanged resou
 
 ## Notes About Earlier Versions of This Project
 
-- Our `template.yaml` configuration used to have `GeneratorModelId`, `AssessorModelId`, and `RubricPrefix` parameters, but these have been removed becuase models and rubrics are now set per batch in `description-config.json`. If your `samconfig.toml` still lists any of these parameters in `parameter_overrides`, delete them, or the deploy may fail with an error that those parameters don't exist in the template.
+- Our `template.yaml` configuration used to have `GeneratorModelId`, `AssessorModelId`, and `RubricPrefix` parameters, but these have been removed because models and rubrics are now set per batch in `description-config.json`. If your `samconfig.toml` still lists any of these parameters in `parameter_overrides`, delete them, or the deploy may fail with an error that those parameters don't exist in the template.

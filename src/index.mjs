@@ -114,7 +114,8 @@ class ErrorList {
 
 /**
  * Turn a byte count into a short readable size, e.g. 512 -> "512 B", 1536 -> "1.5 KB", 2621440 -> "2.5 MB".
- * Uses 1024 bytes per KB. Returns "unknown" for anything that isn't a positive finite number or 0.
+ * Uses 1024 bytes per KB.
+ * Returns "unknown" if the given bytes value is < 0 or a non-finite number.
  */
 function formatBytes(bytes) {
   if (!Number.isFinite(bytes) || bytes < 0) return "unknown";
@@ -130,7 +131,7 @@ function formatBytes(bytes) {
 
 /**
  * Turn milliseconds into a short readable duration, e.g. 5000 -> "5s", 3725000 -> "1h 2m 5s".
- * Returns "unknown" for anything that isn't a positive finite number or 0.
+ * Returns "unknown" if the given ms value is < 0 or a non-finite number.
  */
 function formatDuration(ms) {
   if (!Number.isFinite(ms) || ms < 0) return "unknown";
@@ -208,7 +209,6 @@ class ProcessingSummary {
     });
   }
 
-  // TODO: per-file data table
   format() {
     const models = Object.entries(this.byModel);
 
@@ -236,12 +236,12 @@ class ProcessingSummary {
       totalCost += estimatedInputTokenCost;
       totalCost += estimatedOutputTokenCost;
       lines.push(
-        `  ${modelId}: input=${t.input} ($${estimatedInputTokenCost}) output=${t.output} ($${estimatedOutputTokenCost}) (Bedrock requests: ${t.requests})`,
+        `  ${modelId}: input=${t.input} ($${estimatedInputTokenCost.toFixed(4)}) output=${t.output} ($${estimatedOutputTokenCost.toFixed(4)}) (Bedrock requests: ${t.requests})`,
       );
     }
 
     // Also show total estimated token cost for entire batch
-    lines.push(`\nTotal token cost: $${totalCost}`);
+    lines.push(`\nTotal token cost: $${totalCost.toFixed(4)}`);
 
     return lines.join("\n");
   }
@@ -261,7 +261,7 @@ class ProcessingSummary {
       "Token usage by item:",
       `  Total: input=${total.input} output=${total.output} (${Object.keys(this.byItem).length} Files processed) (Bedrock requests: ${total.requests})`,
       "| File Name | Size | Total Tokens Used | Number of Requests | Input Tokens Used | Output Tokens Used |",
-      "| :--- | :---: | :---: | :---: | :---: | ---: |",
+      "| :--- | :---: | :---: | :---: | :---: | :---: |",
     ];
     for (const [itemName, t] of items) {
       lines.push(
@@ -311,7 +311,7 @@ const estimatedInputTokenCostForModel = (modelId, inputTokenCount) => {
   const modelData = SUPPORTED_MODELS[modelId];
   if (!modelData) { return 0; }
 
-  return modelData.estimatedCostPerMillionInputTokens * (inputTokenCount / 1_000_000).toFixed(4);
+  return modelData.estimatedCostPerMillionInputTokens * (inputTokenCount / 1_000_000);
 }
 
 /* For the given modelId and inputTokenCount, returns the estimated cost */
@@ -319,7 +319,7 @@ const estimatedOutputTokenCostForModel = (modelId, outputTokenCount) => {
   const modelData = SUPPORTED_MODELS[modelId];
   if (!modelData) { return 0; }
 
-  return modelData.estimatedCostPerMillionOutputTokens * (outputTokenCount / 1_000_000).toFixed(4);
+  return modelData.estimatedCostPerMillionOutputTokens * (outputTokenCount / 1_000_000);
 }
 
 // ---------------------------------------------------------------------------
