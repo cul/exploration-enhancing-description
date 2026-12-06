@@ -135,7 +135,7 @@ Resources:
             Type: Succeed
 
           ProcessPdfs:
-            # Output: { pdfKey, errors, tokens }
+            # Output: { pdfKey, errors, processingSummary }
             Type: Map
             ItemsPath: $.pdfKeys
             MaxConcurrency: 5 # Tweak this number - more is faster, but use bedrock's per-minute token quota quicker

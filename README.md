@@ -12,7 +12,7 @@ This repository manages deployment configurations and scripts for the cloud proc
 - An AWS Step Functions state machine processes batches of PDFs uploaded to an S3 bucket.
 - For each PDF:
   - An LLM on Amazon Bedrock consults an indexing manual and generates a MARC record (`.marcxml`) that describes the PDF.
-  - A second LLM assesses that MARC record against a set of quality assessment rubrics (`-assessment.md`) and returns a quality score (Fail, Poor, Good, Excellent) and detailed explanation for the given score.
+  - A second LLM assesses that MARC record against a set of quality assessment rubrics (`-assessment.md`) and returns a quality tier score (Fail, Poor, Good, Excellent) and detailed explanation for the given score.
 
 # Running a batch
 
@@ -75,18 +75,18 @@ FinalizeBatch  ◄────────────────────�
 2. **ProcessPdfs** invokes an underlying `ProcessPdf` Lambda once for every PDF inside the batch's `input` directory, processing up to 3 simultaneously.  Each `ProcessPdf` opteration does the following:
    - Sends a MARCXML file generation prompt to the user-specified `marc_record_creation_model`, along with the PDF, `avery-indexing-manual.md`, and `rubrics.md` files. The returns MARCXML is syntactically validated, and if invalid the proces retries up to `marc_record_creation_retries` times.  A record of all previously sent and received LLM chat messages and the latest validation error are sent as context when a retry occurs.
    - Saves a syntactically valid MARCXML record to `output/<pdf file name>.marcxml`. If a syncatically valid MARCXML record could not be generated, even after multiple retries, it records the final error and skips the assessment for that PDF.
-   - Sends a MARCXML assessment prompt to the user-specified `marc_record_assessment_model`, along with the original PDF, `avery-indexing-manual.md`, and `rubrics.md` files. The output from the LLM, which is a Markdown response that includes a quality score (Fail, Poor, Good, Excellent) and detailed explanation for the given score, is saved to `output/<pdf file name>-assessment.md`.
+   - Sends a MARCXML assessment prompt to the user-specified `marc_record_assessment_model`, along with the original PDF, `avery-indexing-manual.md`, and `rubrics.md` files. The output from the LLM, which is a Markdown response that includes a quality tier score (Fail, Poor, Good, Excellent) and detailed explanation for the given score, is saved to `output/<pdf file name>-assessment.md`.
    - Errors and token counts from previous steps are independently collected and returned to the state machine so they can be written to a final report in a later step. Each individual PDF processing operation is isolated, and shares no state or context with other PDF processing operations. Any failure (or timeout) that arises during the processing of one PDF never interrupts the processing of other PDFs.
 3. **FinalizeBatch** runs once at the end, only after every individual PDF has been processed, and writes final report files to the S3 bucket:
    - `result.txt` – always written. Contains `Success` or `Errors encountered - see errors.txt for details`, plus per-model input/output token totals and costs. Attempts that result in errors can still use tokens, and those token counts are included in these totals. If a Lambda timeout occurs while LLM processing of a PDF is still in progress, token usage information for that particular PDF is unavailable and is not included in the totals.
-   - `breakdown.csv` – always written.  Contains a file by file breakdown of token use for each PDF.
+   - `breakdown.csv` – always written.  Contains a file-by-file breakdown of token use for each PDF, including each PDF's quality tier score.
    - `errors.txt` – written only if any errors were recorded.
 
 To raise or lower how many PDFs are processed simultaneously by the state machine, change `MaxConcurrency` in `template.yaml` and redeploy. Higher is faster, but uses up Bedrock's per-minute token quota faster.
 
 Note: As of November 2026, AWS Lambda functions have a limit of 30 minutes, so each of the Lambdas described above must complete their processing during that amount of time. This is long enough for our purposes, based on the size of the PDFs that we have processed so far. If we ever need to process much larger PDFs or use models that have much higher processing times, we might split the per-PDF MARCXML generation and assessment steps into separate Lambda invocations, or look into Lambda Managed Instances that support up to 90 minutes of processing.
 
-Example batch folder after a run:
+Example batch folder after a complete run:
 
 ```
 my-batch/
@@ -99,6 +99,7 @@ my-batch/
 │   ├── article-1.pdf.marcxml
 │   └── article-1.pdf-assessment.md
 ├── result.txt
+├── breakdown.csv
 └── errors.txt        (only if there were errors)
 ```
 
