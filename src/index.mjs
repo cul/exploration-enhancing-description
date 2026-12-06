@@ -45,10 +45,22 @@ const CONFIG_FILENAME = "description-config.json";
 const MANUAL_FILENAME = "avery-indexing-manual.md";
 const RUBRICS_FILENAME = "rubrics.md";
 
-const SUPPORTED_MODELS = [
-  "us.anthropic.claude-sonnet-5-5",
-  "us.anthropic.claude-opus-5-5",
-];
+// Model ID -> on-demand Bedrock pricing in USD.
+// TODO: fill in the costs from the AWS Bedrock pricing page for the region in use.
+const SUPPORTED_MODELS = {
+  "us.anthropic.claude-haiku-5-5": {
+    estimatedCostPerMillionInputTokens: 0.10,
+    estimatedCostPerMillionOutputTokens: 0.50,
+  },
+  "us.anthropic.claude-sonnet-5-5": {
+    estimatedCostPerMillionInputTokens: 2.00,
+    estimatedCostPerMillionOutputTokens: 10.00,
+  },
+  "us.anthropic.claude-opus-5-5": {
+    estimatedCostPerMillionInputTokens: 4.00,
+    estimatedCostPerMillionOutputTokens: 20.00,
+  },
+};
 const DEFAULT_RETRIES = 1;
 const MAX_TOKENS = 16000;
 const MARC_NS = "http://www.loc.gov/MARC21/slim";
@@ -103,7 +115,7 @@ class ErrorList {
 
 /**
  * Turn a byte count into a short readable size, e.g. 512 -> "512 B", 1536 -> "1.5 KB", 2621440 -> "2.5 MB".
- * Uses 1024 bytes per KB. Returns "unknown" for anything that isn't a non-negative number.
+ * Uses 1024 bytes per KB. Returns "unknown" for anything that isn't a positive finite number.
  */
 function formatBytes(bytes) {
   if (!Number.isFinite(bytes) || bytes < 0) return "unknown";
@@ -115,6 +127,19 @@ function formatBytes(bytes) {
     unit++;
   }
   return unit === 0 ? `${value} B` : `${value.toFixed(1)} ${units[unit]}`;
+}
+
+/**
+ * Turn milliseconds into a short readable duration, e.g. 5000 -> "5s", 3725000 -> "1h 2m 5s".
+ * Returns "unknown" for anything that isn't a positive finite number.
+ */
+function formatDuration(ms) {
+  if (!Number.isFinite(ms) || ms < 0) return "unknown";
+  const totalSeconds = Math.round(ms / 1000);
+  const h = Math.floor(totalSeconds / 3600);
+  const m = Math.floor((totalSeconds % 3600) / 60);
+  const s = totalSeconds % 60;
+  return [h && `${h}h`, (h || m) && `${m}m`, `${s}s`].filter(Boolean).join(" ");
 }
 
 /** Token usage per model and item:
@@ -177,24 +202,38 @@ class TokenTally {
   // TODO: per-file data table
   format() {
     const models = Object.entries(this.byModel);
-    const total = models.reduce(
-      (acc, [, t]) => ({
-        // t is the { requests, input, output } object (value in the kv pairs of the byModel dict)
-        requests: acc.requests + t.requests,
-        input: acc.input + t.input,
-        output: acc.output + t.output,
-      }),
-      { requests: 0, input: 0, output: 0 },
-    );
+
+    // TODO: Decide whether total token count is useful to display. It's often a mix of tokens from different
+    // models that use different numbers of tokens for operations and have different per-token pricing,
+    // so it may only be useful to show per-model token usage.
+    //
+    // const total = models.reduce(
+    //   (acc, [, t]) => ({
+    //     // t is the { requests, input, output } object (value in the kv pairs of the byModel dict)
+    //     requests: acc.requests + t.requests,
+    //     input: acc.input + t.input,
+    //     output: acc.output + t.output,
+    //   }),
+    //   { requests: 0, input: 0, output: 0 },
+    // );
+
     const lines = [
       "Token usage by model:",
-      `  Total: input=${total.input} output=${total.output} (Bedrock requests: ${total.requests})`,
     ];
+    let totalCost = 0;
     for (const [modelId, t] of models) {
+      const estimatedInputTokenCost = estimatedInputTokenCostForModel(modelId, t.input);
+      const estimatedOutputTokenCost = estimatedOutputTokenCostForModel(modelId, t.output);
+      totalCost += estimatedInputTokenCost;
+      totalCost += estimatedOutputTokenCost;
       lines.push(
-        `  ${modelId}: input=${t.input} output=${t.output} (Bedrock requests: ${t.requests})`,
+        `  ${modelId}: input=${t.input} ($${estimatedInputTokenCost}) output=${t.output} ($${estimatedOutputTokenCost}) (Bedrock requests: ${t.requests})`,
       );
     }
+
+    // Also show total estimated token cost for entire batch
+    lines.push(`\nTotal token cost: $${totalCost}`);
+
     return lines.join("\n");
   }
 
@@ -245,6 +284,16 @@ class TokenTally {
     }
     return `${rows.map((row) => row.map(field).join(",")).join("\n")}\n`;
   }
+}
+
+/* For the given modelId and inputTokenCount, returns the estimated cost */
+const estimatedInputTokenCostForModel = (modelId, inputTokenCount) => {
+  return SUPPORTED_MODELS[modelId].estimatedCostPerMillionInputTokens * (inputTokenCount / 1_000_000);
+}
+
+/* For the given modelId and inputTokenCount, returns the estimated cost */
+const estimatedOutputTokenCostForModel = (modelId, inputTokenCount) => {
+  return SUPPORTED_MODELS[modelId].estimatedCostPerMillionOutputTokens * (inputTokenCount / 1_000_000);
 }
 
 // ---------------------------------------------------------------------------
@@ -363,9 +412,9 @@ function parseConfig(bytes) {
   ]) {
     if (raw[field] === undefined) {
       errors.push(`${CONFIG_FILENAME} is missing required field "${field}"`);
-    } else if (!SUPPORTED_MODELS.includes(raw[field])) {
+    } else if (!Object.hasOwn(SUPPORTED_MODELS, raw[field])) {
       errors.push(
-        `${CONFIG_FILENAME} field "${field}" has unsupported value ${JSON.stringify(raw[field])}. Supported models: ${SUPPORTED_MODELS.join(", ")}`,
+        `${CONFIG_FILENAME} field "${field}" has unsupported value ${JSON.stringify(raw[field])}. Supported models: ${Object.keys(SUPPORTED_MODELS).join(", ")}`,
       );
     }
   }
@@ -800,15 +849,15 @@ function describeStepFailure(failure) {
 }
 
 /**
- * Step 3. Input: prepareBatch's output, plus `results` (the Map state's array of processPdf outputs) when
- * PDFs were processed. Writes errors.txt (if there are errors) and result.txt.
+ * Step 3. Input: { input, executionStartTime } (see the FinalizeBatch state's Parameters in template.yaml).
+ * `input` is prepareBatch's output, plus `results` (the Map state's array of processPdf outputs) when
+ * PDFs were processed. `executionStartTime` is the state machine's start time ($$.Execution.StartTime).
+ * Writes errors.txt (if there are errors) and result.txt.
  */
-export const finalizeBatch = async ({
-  bucket,
-  prefix,
-  errors = [],
-  results = [],
-}) => {
+export const finalizeBatch = async ({ input, executionStartTime }) => {
+  const { bucket, prefix, errors = [], results = [] } = input;
+  // Run time up to this final step, which is effectively the whole execution.
+  const runTimeMs = Date.now() - Date.parse(executionStartTime);
   const allErrors = [...errors];
   const tokens = new TokenTally();
 
@@ -840,7 +889,7 @@ export const finalizeBatch = async ({
     tokens.format_csv(),
     "text/csv; charset=utf-8",
   );
-  const resultText = `${hasErrors ? RESULT_ERRORS : RESULT_SUCCESS}\n\n${tokens.format()}\n\n${tokens.format_item_summary()}\n`;
+  const resultText = `${hasErrors ? RESULT_ERRORS : RESULT_SUCCESS}\n\n${tokens.format()}\n\nTotal run time: ${formatDuration(runTimeMs)}\n\n${tokens.format_item_summary()}\n`;
   await putText(
     bucket,
     `${prefix}result.txt`,

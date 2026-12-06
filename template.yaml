@@ -183,6 +183,10 @@ Resources:
           FinalizeBatch:
             Type: Task
             Resource: ${FinalizeBatchFunctionArn}
+            # Wrap the state rather than listing fields: on the invalid-batch path there is no $.results.
+            Parameters:
+              input.$: $
+              executionStartTime.$: $$.Execution.StartTime # used to report total run time in result.txt
             Retry:
               - ErrorEquals:
                   [
