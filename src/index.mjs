@@ -211,20 +211,6 @@ class ProcessingSummary {
   format() {
     const models = Object.entries(this.byModel);
 
-    // TODO: Decide whether total token count is useful to display. It's often a mix of tokens from different
-    // models that use different numbers of tokens for operations and have different per-token pricing,
-    // so it may only be useful to show per-model token usage.
-    //
-    // const total = models.reduce(
-    //   (acc, [, t]) => ({
-    //     // t is the { requests, input, output } object (value in the kv pairs of the byModel dict)
-    //     requests: acc.requests + t.requests,
-    //     input: acc.input + t.input,
-    //     output: acc.output + t.output,
-    //   }),
-    //   { requests: 0, input: 0, output: 0 },
-    // );
-
     const lines = [
       "Token usage by model:",
     ];
@@ -281,8 +267,6 @@ class ProcessingSummary {
       [
         "File Name",
         "Size (bytes)",
-        // TODO: Maybe remove the column below? It blends input and output tokens, which have different costs.
-        // "Total Tokens Used",
         "Number of Requests",
         "Input Tokens Used",
         "Output Tokens Used",
@@ -293,8 +277,6 @@ class ProcessingSummary {
       rows.push([
         itemName,
         t.size,
-        // TODO: Maybe remove the column below? It blends input and output tokens, which have different costs.
-        // t.input + t.output,
         t.requests,
         t.input,
         t.output,
@@ -340,18 +322,6 @@ async function getObjectBytesIfExists(bucket, key) {
     throw err;
   }
 }
-
-// TODO: Delete this unused function?
-// async function getObjectSize(bucket, key) {
-//   try {
-//     const obj = await s3.send(
-//       new HeadObjectCommand({ Bucket: bucket, Key: key }),
-//     );
-//     return obj.ContentLength;
-//   } catch (err) {
-//     throw err;
-//   }
-// }
 
 async function objectExists(bucket, key) {
   try {
