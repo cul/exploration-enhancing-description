@@ -35,7 +35,7 @@ Resources:
         - S3ReadPolicy:
             BucketName: !Ref BucketName
 
-  # Step 2: one invocation per PDF. Each PDF gets the full 15-minute Lambda limit.
+  # Step 2: one invocation per PDF. Each PDF gets the full 30-minute Lambda limit.
   ProcessPdfFunction:
     Type: AWS::Serverless::Function
     Properties:

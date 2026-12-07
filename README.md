@@ -76,10 +76,10 @@ FinalizeBatch  ◄────────────────────�
 2. **ProcessPdfs** invokes an underlying `ProcessPdf` Lambda once for every PDF inside the batch's `input` directory, processing up to 5 simultaneously.  Each `ProcessPdf` operation does the following:
    - Sends a MARCXML file generation prompt to the user-specified `marc_record_creation_model`, along with the PDF, `avery-indexing-manual.md`, and `rubrics.md` files. The returned MARCXML is syntactically validated, and if invalid the process retries up to `marc_record_creation_retries` times.  A record of all previously sent and received LLM chat messages and the latest validation error are sent as context when a retry occurs.
    - Saves a syntactically valid MARCXML record to `output/<pdf file name>.marcxml`. If a syntactically valid MARCXML record could not be generated, even after multiple retries, it records the final error and skips the assessment for that PDF.
-   - Sends a MARCXML assessment prompt to the user-specified `marc_record_assessment_model`, along with the original PDF, `avery-indexing-manual.md`, and `rubrics.md` files. The output from the LLM, which is a Markdown response that includes a quality tier score (Fail, Poor, Good, Excellent) and detailed explanation for the given score, is saved to `output/<pdf file name>-assessment.md`.
+   - Sends a MARCXML assessment prompt to the user-specified `marc_record_assessment_model`, along with the MARCXML file generated in the previous step, the original PDF, the `avery-indexing-manual.md` file, and the `rubrics.md` file. The output from the LLM, which is a Markdown response that includes a quality tier score (Fail, Poor, Good, Excellent) and detailed explanation for the given score, is saved to `output/<pdf file name>-assessment.md`.
    - Errors and token counts from previous steps are independently collected and returned to the state machine so they can be written to a final report in a later step. Each individual PDF processing operation is isolated, and shares no state or context with other PDF processing operations. Any failure (or timeout) that arises during the processing of one PDF never interrupts the processing of other PDFs.
 3. **FinalizeBatch** runs once at the end, only after every individual PDF has been processed, and writes final report files to the S3 bucket:
-   - `result.txt` – always written. Contains `Success` or `Errors encountered - see errors.txt for details`, plus per-model input/output token totals and costs. Attempts that result in errors can still use tokens, and those token counts are included in these totals. If a Lambda timeout occurs while LLM processing of a PDF is still in progress, token usage information for that particular PDF is unavailable and is not included in the totals.
+   - `result.txt` – always written. Contains `Success` or `Errors encountered - see errors.txt for details`, plus per-model input/output token totals and costs. Also includes information about the total run time and prints out a simple table of results with the list of processed files. Attempts that result in errors can still use tokens, and those token counts are included in these totals. If a Lambda timeout occurs while LLM processing of a PDF is still in progress, token usage information for that particular PDF is unavailable and is not included in the totals.
    - `breakdown.csv` – always written.  Contains a file-by-file breakdown of token use for each PDF, including each PDF's quality tier score.
    - `errors.txt` – written only if any errors were recorded.
 
@@ -106,7 +106,7 @@ my-batch/
 
 ## Watching a batch
 
-In the AWS console, open **Step Functions → State machines → BatchStateMachine…** to see each batch as an execution. The graph shows which step is running or failed. In the ProcessPdfs step you can open each PDF's run to see its input, output, and errors.
+In the AWS console, open **Step Functions → State machines → `<stack-name>-batch`** to see each batch as an execution. The graph shows which step is running or failed. In the ProcessPdfs step you can open each PDF's run to see its input, output, and errors.
 
 **Limits:**
 - A batch as a whole has no time limit, but processing of each PDF must finish within 30 minutes (due to Lambda run duration limits). Any ProcessPdf operation that does not complete within the allowed time is recorded in `errors.txt`.
@@ -212,7 +212,7 @@ You might be wondering: Why do I need to export my credentials? Can't I just pas
 
 ## Deploying Changes to an Existing Stack
 
-You can make changes to your `template.yml` or application `src/` directory files and re-deploy without needing to tear down the entire stack.  All you need to do is run a new `sam build` followed by a `sam deploy`.  Follow these steps:
+You can make changes to your `template.yaml` or application `src/` directory files and re-deploy without needing to tear down the entire stack.  All you need to do is run a new `sam build` followed by a `sam deploy`.  Follow these steps:
 
 1. Make your change locally in the `src/` directory and save.
 2. Run the build command: `sam build --use-container`

@@ -161,7 +161,6 @@ class ProcessingSummary {
     t.output += outputTokens;
   }
 
-  // TODO A way to build the table for summary output
   add_by_item(itemKey, inputTokens, outputTokens, requests = 1) {
     const t = this.item_entry(itemKey);
     t.requests += requests;
@@ -314,7 +313,7 @@ const estimatedInputTokenCostForModel = (modelId, inputTokenCount) => {
   return modelData.estimatedCostPerMillionInputTokens * (inputTokenCount / 1_000_000);
 }
 
-/* For the given modelId and inputTokenCount, returns the estimated cost */
+/* For the given modelId and outputTokenCount, returns the estimated cost */
 const estimatedOutputTokenCostForModel = (modelId, outputTokenCount) => {
   const modelData = SUPPORTED_MODELS[modelId];
   if (!modelData) { return 0; }
@@ -406,7 +405,15 @@ async function listInputPdfKeys(bucket, inputPrefix) {
  * EventBridge version does too, so use the key as given if it exists, otherwise the decoded form.
  */
 async function resolveEventKey(bucket, rawKey) {
-  const decoded = decodeURIComponent(rawKey.replace(/\+/g, " "));
+  let decoded;
+  try {
+    decoded = decodeURIComponent(rawKey.replace(/\+/g, " "));
+  } catch {
+    // A "URIError: URI malformed" error can come up when a batch folder has a literal "%" in
+    // its name (like "100% batch"). This means that the rawKey wasn't url-encoded and
+    // should be used as is without transformation.
+    return rawKey;
+  }
   if (decoded === rawKey || (await objectExists(bucket, rawKey))) return rawKey;
   return decoded;
 }
@@ -895,7 +902,7 @@ export const finalizeBatch = async ({ input, executionStartTime }) => {
 
   for (const r of results) {
     if (r.failure) {
-      // The processPdf Lambda itself failed (e.g. hit its 15-minute timeout) and the Map's Catch recorded it.
+      // The processPdf Lambda itself failed (e.g. hit its 30-minute timeout) and the Map's Catch recorded it.
       allErrors.push(
         `[${new Date().toISOString()}] ${r.pdfKey.split("/").pop()}: processing step failed (${describeStepFailure(r.failure)}). Tokens used for this file before the failure are not included in result.txt.`,
       );
