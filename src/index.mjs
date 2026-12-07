@@ -142,16 +142,29 @@ function formatDuration(ms) {
   return [h && `${h}h`, (h || m) && `${m}m`, `${s}s`].filter(Boolean).join(" ");
 }
 
+// Pipeline steps that use a model. Token usage is tracked separately for each one.
+const STEP_CREATION = "creation";
+const STEP_ASSESSMENT = "assessment";
+const STEPS = [
+  { key: STEP_CREATION, label: "MARC Generation Model", configField: "creationModel" },
+  { key: STEP_ASSESSMENT, label: "MARC Assessment Model", configField: "assessmentModel" },
+];
+
 /** Processing summary, including token usage per model and item:
  * {
- *   [modelId]: { requests, input, output },
- *   [itemKey]: { requests, size, input, output, qualityTier }
+ *   byModel: { [modelId]: { requests, input, output } },
+ *   byItem:  { [itemKey]: { requests, size, qualityTier, creation: { input, output }, assessment: { input, output } } }
  * }
+ * `config` (the parsed description-config.json) names the model used for each step; it is used for the CSV
+ * column headers and per-step cost estimates.
  */
 class ProcessingSummary {
-  constructor() {
+  constructor(config = null) {
     this.byModel = {};
     this.byItem = {};
+    this.stepModels = Object.fromEntries(
+      STEPS.map((s) => [s.key, config?.[s.configField] ?? null]),
+    );
   }
 
   add_by_model(modelId, inputTokens, outputTokens, requests = 1) {
@@ -161,11 +174,12 @@ class ProcessingSummary {
     t.output += outputTokens;
   }
 
-  add_by_item(itemKey, inputTokens, outputTokens, requests = 1) {
+  /** Add token usage for one step (STEP_CREATION or STEP_ASSESSMENT) of one item. */
+  add_by_item(itemKey, step, inputTokens, outputTokens, requests = 1) {
     const t = this.item_entry(itemKey);
     t.requests += requests;
-    t.input += inputTokens;
-    t.output += outputTokens;
+    t[step].input += inputTokens;
+    t[step].output += outputTokens;
   }
 
   merge(processingSummary) {
@@ -181,7 +195,12 @@ class ProcessingSummary {
   }
   merge_by_item(byItem) {
     for (const [itemName, t] of Object.entries(byItem || {})) {
-      this.add_by_item(itemName, t.input ?? 0, t.output ?? 0, t.requests ?? 0);
+      const entry = this.item_entry(itemName);
+      entry.requests += t.requests ?? 0;
+      for (const { key } of STEPS) {
+        entry[key].input += t[key]?.input ?? 0;
+        entry[key].output += t[key]?.output ?? 0;
+      }
       this.set_item_size(itemName, t.size ?? 0);
       if (t.qualityTier) this.set_item_quality_tier(itemName, t.qualityTier);
     }
@@ -202,10 +221,20 @@ class ProcessingSummary {
     return (this.byItem[itemKey] ??= {
       requests: 0,
       size: 0,
-      input: 0,
-      output: 0,
       qualityTier: "",
+      ...Object.fromEntries(STEPS.map((s) => [s.key, { input: 0, output: 0 }])),
     });
+  }
+
+  /** An item's input and output tokens summed across all steps. */
+  static item_totals(t) {
+    return STEPS.reduce(
+      (acc, { key }) => ({
+        input: acc.input + t[key].input,
+        output: acc.output + t[key].output,
+      }),
+      { input: 0, output: 0 },
+    );
   }
 
   format() {
@@ -232,10 +261,13 @@ class ProcessingSummary {
   }
 
   format_item_summary() {
-    const items = Object.entries(this.byItem);
+    const items = Object.entries(this.byItem).map(([itemName, t]) => [
+      itemName,
+      { ...t, ...ProcessingSummary.item_totals(t) },
+    ]);
     const total = items.reduce(
       (acc, [, t]) => ({
-        // t is the { requests, input, output } object (value in the kv pairs of the byItem dict)
+        // t is the byItem entry plus its summed { input, output } token counts
         requests: acc.requests + t.requests,
         input: acc.input + t.input,
         output: acc.output + t.output,
@@ -256,30 +288,50 @@ class ProcessingSummary {
     return lines.join("\n");
   }
 
-  /** The byItem data as CSV, one row per file. Size is in raw bytes so spreadsheets can sort and sum it. */
+  /**
+   * The byItem data as CSV, one row per file, with input/output tokens and estimated cost (USD) for each step.
+   * Size is in raw bytes and costs are plain numbers so spreadsheets can sort and sum them.
+   */
   format_csv() {
     // Quote a field if it contains a comma, quote or line break; double any quotes inside it.
     const field = (value) => {
       const s = String(value);
       return /[",\r\n]/.test(s) ? `"${s.replaceAll('"', '""')}"` : s;
     };
+    const stepHeaders = STEPS.flatMap(({ key, label }) => {
+      const name = `${label} (${this.stepModels[key] ?? "unknown model"})`;
+      return [
+        `${name} input tokens`,
+        `${name} input token estimated cost`,
+        `${name} output tokens`,
+        `${name} output token estimated cost`,
+      ];
+    });
     const rows = [
       [
         "File Name",
         "Size (bytes)",
         "Number of Requests",
-        "Input Tokens Used",
-        "Output Tokens Used",
+        ...stepHeaders,
         "Quality Tier",
       ],
     ];
     for (const [itemName, t] of Object.entries(this.byItem)) {
+      const stepValues = STEPS.flatMap(({ key }) => {
+        const modelId = this.stepModels[key];
+        const { input, output } = t[key];
+        return [
+          input,
+          estimatedInputTokenCostForModel(modelId, input).toFixed(6),
+          output,
+          estimatedOutputTokenCostForModel(modelId, output).toFixed(6),
+        ];
+      });
       rows.push([
         itemName,
         t.size,
         t.requests,
-        t.input,
-        t.output,
+        ...stepValues,
         t.qualityTier || "[unavailable]",
       ]);
     }
@@ -470,14 +522,15 @@ function pdfDocumentBlock(title, bytes) {
  * Send one InvokeModel request (Anthropic Messages format). Every call is a fresh, self-contained request:
  * no system prompt and no context beyond the messages passed in.
  *
- * We pass the itemKey of the record the prompt is related to as well, in order to track token usage on a per-item basis.
+ * We pass the itemKey of the record the prompt is related to and the pipeline step (STEP_CREATION or STEP_ASSESSMENT),
+ * in order to track token usage per item and per step.
  *
  * Token usage is read from the `usage` object in the response body.
  *
  * Returns { content, text } where `content` is the full assistant content array (thinking blocks included,
  * so it can be sent back unchanged in a follow-up turn) and `text` is the concatenated text output.
  */
-async function invokeClaude(modelId, itemKey, messages, tokens) {
+async function invokeClaude(modelId, itemKey, step, messages, processingSummary) {
   const command = new InvokeModelCommand({
     modelId,
     contentType: "application/json",
@@ -499,10 +552,10 @@ async function invokeClaude(modelId, itemKey, messages, tokens) {
     (usage.cache_creation_input_tokens ?? 0) +
     (usage.cache_read_input_tokens ?? 0);
   const outputTokens = usage.output_tokens ?? 0;
-  tokens.add_by_model(modelId, inputTokens, outputTokens);
-  tokens.add_by_item(itemKey, inputTokens, outputTokens);
+  processingSummary.add_by_model(modelId, inputTokens, outputTokens);
+  processingSummary.add_by_item(itemKey, step, inputTokens, outputTokens);
   console.log(
-    `${modelId}: input=${inputTokens} output=${outputTokens} stop_reason=${payload.stop_reason} for=${itemKey}`,
+    `${modelId}: input=${inputTokens} output=${outputTokens} stop_reason=${payload.stop_reason} for=${itemKey} step=${step}`,
   );
 
   if (payload.stop_reason === "refusal") {
@@ -612,6 +665,7 @@ async function createMarcRecord({
     const { content, text } = await invokeClaude(
       config.creationModel,
       pdfFileName,
+      STEP_CREATION,
       messages,
       processingSummary,
     );
@@ -655,6 +709,7 @@ async function assessMarcRecord({
   const { text } = await invokeClaude(
     config.assessmentModel,
     pdfFileName,
+    STEP_ASSESSMENT,
     messages,
     processingSummary,
   );
@@ -834,7 +889,7 @@ export const prepareBatch = async (event) => {
  */
 export const processPdf = async ({ bucket, prefix, config, pdfKey }) => {
   const errors = new ErrorList();
-  const processingSummary = new ProcessingSummary();
+  const processingSummary = new ProcessingSummary(config);
   try {
     await runPdf({ bucket, prefix, pdfKey, config, processingSummary, errors });
   } catch (err) {
@@ -864,11 +919,11 @@ function describeStepFailure(failure) {
  * Writes errors.txt (if there are errors) and result.txt.
  */
 export const finalizeBatch = async ({ input, executionStartTime }) => {
-  const { bucket, prefix, errors = [], results = [] } = input;
+  const { bucket, prefix, config, errors = [], results = [] } = input;
   // Run time up to this final step, which is effectively the whole execution.
   const runTimeMs = Date.now() - Date.parse(executionStartTime);
   const allErrors = [...errors];
-  const processingSummary = new ProcessingSummary();
+  const processingSummary = new ProcessingSummary(config);
 
   for (const r of results) {
     if (r.failure) {
