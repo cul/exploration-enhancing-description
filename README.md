@@ -127,7 +127,7 @@ On a Mac, you can install the SAM CLI with Homebrew:
 
 `brew install aws-sam-cli`
 
-Once you have SAM installed, you can run the commands below to build, deploy, update, and delete your stack.
+Once you have SAM installed, you can run the commands below to build your project and then deploy, update, and delete your stack.
 
 ## Build the project
 
