@@ -953,7 +953,8 @@ export const finalizeBatch = async ({ input, executionStartTime }) => {
     processingSummary.format_csv(),
     "text/csv; charset=utf-8",
   );
-  const resultText = `${hasErrors ? RESULT_ERRORS : RESULT_SUCCESS}\n\n${processingSummary.format()}\n\nTotal run time: ${formatDuration(runTimeMs)}\n\n${processingSummary.format_item_summary()}\n`;
+  const resultText = `${hasErrors ? RESULT_ERRORS : RESULT_SUCCESS}\n\n${processingSummary.format()}\n\nTotal run time: ${formatDuration(runTimeMs)}\n`;
+  // TODO: Possibly re-add `\n\n${processingSummary.format_item_summary()}` to the output above if we want to show any per-item information in the result file.
   await putText(
     bucket,
     `${prefix}result.txt`,
