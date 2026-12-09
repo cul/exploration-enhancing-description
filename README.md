@@ -21,7 +21,7 @@ This repository manages deployment configurations and scripts for the cloud proc
 Create a new folder anywhere in the bucket (you choose the name) and upload:
 
 - `avery-indexing-manual.md` – the Avery Indexing Manual, describing the rules for analyzing PDFs and generating MARC records.
-- `rubrics.md` – the rubric describing the possible ratings: Fail, Poor, Good, Excellent.
+- `rubric.md` – the rubric describing the possible ratings: Fail, Poor, Good, Excellent.
 - `input/` – a subfolder containing one or more `.pdf` files. One MARC file and one assessment file are generated per PDF. Only PDFs directly inside `input/` are processed (not nested subfolders).
 
 ## Step 2: Upload `description-config.json` to your batch folder in the bucket
@@ -72,11 +72,11 @@ FinalizeBatch  ◄────────────────────�
 
 ![step-function-diagram](step-function-diagram.png)
 
-1. **PrepareBatch** checks that `avery-indexing-manual.md`, `rubrics.md`, and at least one `input/*.pdf` file exist, and that `description-config.json` is valid. If anything is wrong, it records a list of all errors and the state machine skips straight to FinalizeBatch without calling any model.
+1. **PrepareBatch** checks that `avery-indexing-manual.md`, `rubric.md`, and at least one `input/*.pdf` file exist, and that `description-config.json` is valid. If anything is wrong, it records a list of all errors and the state machine skips straight to FinalizeBatch without calling any model.
 2. **ProcessPdfs** invokes an underlying `ProcessPdf` Lambda once for every PDF inside the batch's `input` directory, processing up to 5 simultaneously.  Each `ProcessPdf` operation does the following:
-   - Sends a MARCXML file generation prompt to the user-specified `marc_record_creation_model`, along with the PDF, `avery-indexing-manual.md`, and `rubrics.md` files. The returned MARCXML is syntactically validated, and if invalid the process retries up to `marc_record_creation_retries` times.  A record of all previously sent and received LLM chat messages and the latest validation error are sent as context when a retry occurs.
+   - Sends a MARCXML file generation prompt to the user-specified `marc_record_creation_model`, along with the PDF, `avery-indexing-manual.md`, and `rubric.md` files. The returned MARCXML is syntactically validated, and if invalid the process retries up to `marc_record_creation_retries` times.  A record of all previously sent and received LLM chat messages and the latest validation error are sent as context when a retry occurs.
    - Saves a syntactically valid MARCXML record to `output/<pdf file name>.marcxml`. If a syntactically valid MARCXML record could not be generated, even after multiple retries, it records the final error and skips the assessment for that PDF.
-   - Sends a MARCXML assessment prompt to the user-specified `marc_record_assessment_model`, along with the MARCXML file generated in the previous step, the original PDF, the `avery-indexing-manual.md` file, and the `rubrics.md` file. The output from the LLM, which is a Markdown response that includes a quality tier score (Fail, Poor, Good, Excellent) and detailed explanation for the given score, is saved to `output/<pdf file name>-assessment.md`.
+   - Sends a MARCXML assessment prompt to the user-specified `marc_record_assessment_model`, along with the MARCXML file generated in the previous step, the original PDF, the `avery-indexing-manual.md` file, and the `rubric.md` file. The output from the LLM, which is a Markdown response that includes a quality tier score (Fail, Poor, Good, Excellent) and detailed explanation for the given score, is saved to `output/<pdf file name>-assessment.md`.
    - Errors and token counts from previous steps are independently collected and returned to the state machine so they can be written to a final report in a later step. Each individual PDF processing operation is isolated, and shares no state or context with other PDF processing operations. Any failure (or timeout) that arises during the processing of one PDF never interrupts the processing of other PDFs.
 3. **FinalizeBatch** runs once at the end, only after every individual PDF has been processed, and writes final report files to the S3 bucket:
    - `result.txt` – always written. Contains `Success` or `Errors encountered - see errors.txt for details`, plus per-model input/output token totals and costs. Also prints the total run time.
@@ -92,7 +92,7 @@ Example batch folder after a complete run:
 ```
 my-batch/
 ├── avery-indexing-manual.md
-├── rubrics.md
+├── rubric.md
 ├── description-config.json
 ├── input/
 │   └── article-1.pdf
