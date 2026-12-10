@@ -87,59 +87,7 @@ const getMarcCreationPrompt = (pdfFileName) =>
   - Create a valid MARCXML record that describes the content given in "${pdfFileName}".
   - Refer to the "${RUBRIC_FILENAME}" and "${MANUAL_FILENAME}" files to create a MARC record with the best possible quality. The MARCXML output that you create will be evaluated at a later time using the Excellent, Good, Poor, or Fail tiers defined in "${RUBRIC_FILENAME}".
   - Return only MARCXML in your response.
-
-  # Some specific instructions to keep in mind when generating the MARC 008 field value
-
-  The 008 control field MUST be exactly 40 characters. Every position must be
-  filled; blanks are literal space characters, not omitted. Never collapse,
-  trim, or drop spaces.
-
-  Before you write any output, build the 008 field segment by segment,
-  following the table below. While building it, think of each blank as "#"
-  so that you can count it. Each segment must have exactly the stated number
-  of characters:
-
-  | Positions | Len | Element                         | Rules |
-  |-----------|-----|---------------------------------|-------|
-  | 00-05     | 6   | Date entered on file            | yymmdd (today's date) |
-  | 06        | 1   | Type of date / pub status       | usually "s" (single known date); "m" for a range; "n" if unknown |
-  | 07-10     | 4   | Date 1                          | 4-digit year; use "u" for unknown digits (e.g., 19uu) |
-  | 11-14     | 4   | Date 2                          | "####" if not applicable |
-  | 15-17     | 3   | Place of publication            | MARC country code, padded with # to 3 chars (e.g., "nyu", "xx#", "enk") |
-  | 18-21     | 4   | Illustrations                   | up to 4 codes, left-justified, padded with # (e.g., "a###"; "####" if none) |
-  | 22        | 1   | Target audience                 | "#" if unknown/general |
-  | 23        | 1   | Form of item                    | "#" for regular print; "o" for online; "s" for electronic |
-  | 24-27     | 4   | Nature of contents              | up to 4 codes, padded with # ("####" if none) |
-  | 28        | 1   | Government publication          | "#" if not a government publication |
-  | 29        | 1   | Conference publication          | "0" or "1" |
-  | 30        | 1   | Festschrift                     | "0" or "1" |
-  | 31        | 1   | Index                           | "0" or "1" |
-  | 32        | 1   | Undefined                       | always "#" |
-  | 33        | 1   | Literary form                   | "0" = not fiction; "1" = fiction; etc. |
-  | 34        | 1   | Biography                       | "#" if no biographical material |
-  | 35-37     | 3   | Language                        | MARC language code (e.g., "eng") |
-  | 38        | 1   | Modified record                 | "#" |
-  | 39        | 1   | Cataloging source               | "d" (other) |
-
-  If a value in positions 18-34 or 38-39 cannot be determined from the PDF,
-  use the fill character "|" rather than leaving the position out. Never use
-  "|" in positions 00-17.
-
-  Check the assembled value segment by segment against these running totals:
-  6, 7, 11, 15, 18, 22, 23, 24, 28, 29, 30, 31, 32, 33, 34, 35, 38, 39, 40.
-  If the total is not exactly 40, fix the segment that is wrong and check
-  again. Then replace every "#" with a single space.
-
-  Worked example (a 2023 nonfiction book published in New York, in English,
-  no illustrations, no index):
-    With # for blanks: 240115s2023####nyu###########000#0#eng#d   (40 characters)
-    In the record:     <controlfield tag="008">240115s2023    nyu           000 0 eng d</controlfield>
-
-  Note that positions 18-28 in this example are 11 consecutive spaces.
-  Runs of spaces like this are where errors most often occur. Count them.
-
-  The controlfield must contain exactly 40 characters, with no leading or
-  trailing whitespace and no line breaks inside the element.
+  - Ensure that the MARC 008 field is exactly 40 characters long and valid in the context of the MARC specification. This is absolutely essential.
   `;
 
 const getMarcRetryPrompt = (errMessage) =>
@@ -660,12 +608,21 @@ function toMarcXmlDocument(text) {
     isArray: (n) => ["controlfield", "datafield", "subfield"].includes(n),
   }).parse(xml);
   const rec = parsed.record;
-  const leader =
-    typeof rec.leader === "string" ? rec.leader : String(rec.leader ?? "");
+  // Read the leader from the raw XML, because the parser trims leading/trailing whitespace and we return the raw XML.
+  const leader = xml.match(/<leader\b[^>]*>([^<]*)<\/leader>/)?.[1] ?? "";
   if (leader.length !== 24)
     throw new Error(`Leader must be 24 characters (got ${leader.length})`);
   if (!(rec.controlfield || []).some((f) => f.tag === "008"))
     throw new Error("Missing 008 control field");
+  // Read the 008 value from the raw XML, because the parser trims leading/trailing whitespace (which is significant here).
+  const field008 =
+    xml.match(/<controlfield\b[^>]*\btag=["']008["'][^>]*>([^<]*)<\/controlfield>/)?.[1] ?? "";
+  if (field008.length !== 40) {
+    console.log(`Encountered invalid 008 control field (${field008.length} characters instead of 40)`);
+    throw new Error(
+      `008 control field must be 40 characters (got ${field008.length})`,
+    );
+  }
   if (!(rec.datafield || []).some((f) => f.tag === "245"))
     throw new Error("Missing 245 title field");
   for (const df of rec.datafield || []) {
